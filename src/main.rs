@@ -1936,6 +1936,15 @@ fn reconcile_border(a: &mut [f32], scale_a: f32, edge_a: u32, b: &mut [f32], sca
     Some((mx(a), mx(b)))
 }
 
+/// CPU mirror of the normal-mode texel write in src/brush.wgsl: `clamp(cur + strength * f / sc, -lim, lim)` with
+/// `lim = min(world_limit / sc, 60000)`. `f` is the brush falloff at the texel's world position, which on a shared edge is the
+/// same in both patches (eval_pos/eval_nrm on an edge only use that edge). Pure model for the seam tests, not wired.
+#[allow(dead_code)]
+fn brush_write_cpu(cur: f32, strength: f32, f: f32, sc: f32, world_limit: f32) -> f32 {
+    let lim = (world_limit / sc).min(60000.0);
+    (cur + strength * f / sc).clamp(-lim, lim)
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7542,5 +7551,64 @@ mod reconcile_border_tests {
         assert!(reconcile_border(&mut a, 1.0, 9, &mut b, 1.5, 3, D, false).is_none());
         assert!(reconcile_border(&mut a[..9].to_vec(), 1.0, 1, &mut b, 1.5, 3, D, false).is_none());
         assert_eq!((a, b), (a0, b0));
+    }
+}
+
+#[cfg(test)]
+mod brush_seam_tests {
+    use super::*;
+
+    const D: u32 = 4;
+    const SA: f32 = 3.0;
+    const SB: f32 = 1.5;
+
+    /// A edge 1 and B edge 3 with equal world values; returns the two tiles.
+    fn pair() -> (Vec<f32>, Vec<f32>) {
+        let a: Vec<f32> = (0..25).map(|i| (i % 6) as f32 * 0.01).collect();
+        let mut b = vec![0.0f32; 25];
+        for i in 0..=D {
+            b[(i * 5) as usize] = a[(i * 5 + D) as usize] * SA / SB;
+        }
+        (a, b)
+    }
+
+    fn stroke(a: &mut [f32], b: Option<&mut [f32]>, strength: f32, limit: f32) {
+        // Same falloff on both sides of a border texel (same world position), different per texel along the edge.
+        let mut b = b;
+        for i in 0..=D {
+            let f = 0.2 + 0.2 * i as f32;
+            let ia = (i * 5 + D) as usize;
+            a[ia] = brush_write_cpu(a[ia], strength, f, SA, limit);
+            if let Some(b) = b.as_deref_mut() {
+                let ib = (i * 5) as usize;
+                b[ib] = brush_write_cpu(b[ib], strength, f, SB, limit);
+            }
+        }
+    }
+
+    #[test]
+    fn two_tiles_stay_seam_free_after_a_stroke() {
+        let (mut a, mut b) = pair();
+        assert_eq!(border_mismatch(&a, SA, 1, &b, SB, 3, D, false), Some(0.0));
+        stroke(&mut a, Some(&mut b), 0.05, 1.0e6);
+        assert!(border_mismatch(&a, SA, 1, &b, SB, 3, D, false).unwrap() < 1e-5);
+    }
+
+    #[test]
+    fn clamp_is_world_consistent() {
+        let (mut a, mut b) = pair();
+        stroke(&mut a, Some(&mut b), 100.0, 0.5);
+        assert!(border_mismatch(&a, SA, 1, &b, SB, 3, D, false).unwrap() < 1e-5);
+        assert!((a[4] * SA - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn neighbour_without_a_tile_leaves_a_seam() {
+        // The brush returns early for ptable[pid] == NO_TILE, so B keeps displacement 0 while A's border moves.
+        let (mut a, _) = pair();
+        let b0 = vec![0.0f32; 25];
+        a.iter_mut().for_each(|v| *v = 0.0);
+        stroke(&mut a, None, 0.05, 1.0e6);
+        assert!(border_mismatch(&a, SA, 1, &b0, SB, 3, D, false).unwrap() > 0.01);
     }
 }
