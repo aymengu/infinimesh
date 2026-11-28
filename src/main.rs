@@ -2042,6 +2042,48 @@ fn plan_residency(infos: &[PatchSelfInfo], importance: &[f32], tile_bytes: u64, 
     keep
 }
 
+/// SAGE: a tile waiting for upload.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct UploadItem {
+    importance: f32,
+    age_frames: u16,
+    bytes: u64,
+}
+
+/// SAGE bandwidth plan for one frame: indices of the tiles to upload within `bytes_budget`, in upload order. Priority is
+/// `importance * (1 + age)`. Starvation guard: items with `age >= age_cap` go first (oldest first) so nothing waits forever; if a
+/// starved item alone is larger than the budget it is still sent when nothing else was chosen (one over-budget item per frame).
+/// Items that do not fit are skipped and smaller ones may still fill the budget. NaN priority counts as 0. Not wired.
+#[allow(dead_code)]
+fn plan_uploads(items: &[UploadItem], bytes_budget: u64, age_cap: u16) -> Vec<usize> {
+    let prio = |i: usize| {
+        let p = items[i].importance * (1.0 + items[i].age_frames as f32);
+        if p.is_finite() { p } else { 0.0 }
+    };
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (sa, sb) = (items[a].age_frames >= age_cap, items[b].age_frames >= age_cap);
+        sb.cmp(&sa)
+            .then_with(|| if sa && sb { items[b].age_frames.cmp(&items[a].age_frames) } else { std::cmp::Ordering::Equal })
+            .then_with(|| prio(b).partial_cmp(&prio(a)).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.cmp(&b))
+    });
+    let (mut out, mut used) = (Vec::new(), 0u64);
+    for &i in &order {
+        if used.saturating_add(items[i].bytes) <= bytes_budget {
+            used += items[i].bytes;
+            out.push(i);
+        }
+    }
+    if out.is_empty() {
+        if let Some(&i) = order.iter().find(|&&i| items[i].age_frames >= age_cap) {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7835,5 +7877,45 @@ mod residency_tests {
         assert_eq!(plan_residency(&infos, &[1.0, 1.0, 1.0], 1, 1), vec![false, true, false]);
         // A NaN importance counts as value 0, so the finite one wins.
         assert_eq!(plan_residency(&infos, &[1.0, f32::NAN, 1.0], 1, 1), vec![false, false, true]);
+    }
+}
+
+#[cfg(test)]
+mod upload_plan_tests {
+    use super::*;
+
+    fn it(importance: f32, age: u16, bytes: u64) -> UploadItem {
+        UploadItem { importance, age_frames: age, bytes }
+    }
+
+    #[test]
+    fn budget_is_respected_and_order_follows_priority() {
+        let items = [it(1.0, 0, 100), it(5.0, 0, 100), it(3.0, 0, 100)];
+        assert_eq!(plan_uploads(&items, 250, 1000), vec![1, 2]);
+        assert_eq!(plan_uploads(&items, 1000, 1000), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn age_raises_priority() {
+        let items = [it(1.0, 9, 10), it(2.0, 0, 10)];
+        assert_eq!(plan_uploads(&items, 10, 1000), vec![0]);
+    }
+
+    #[test]
+    fn starved_tiles_go_first_and_eventually_get_uploaded() {
+        let items = [it(100.0, 0, 10), it(0.0, 50, 10), it(100.0, 0, 10)];
+        assert_eq!(plan_uploads(&items, 10, 50), vec![1]);
+        // A starved tile larger than the budget is still sent alone.
+        let big = [it(1.0, 0, 5), it(0.0, 80, 500)];
+        assert_eq!(plan_uploads(&big, 100, 50), vec![0]);
+        let only = [it(1.0, 0, 600), it(0.0, 80, 500)];
+        assert_eq!(plan_uploads(&only, 100, 50), vec![1]);
+    }
+
+    #[test]
+    fn small_items_fill_after_a_skipped_big_one_and_empty_is_empty() {
+        let items = [it(9.0, 0, 90), it(1.0, 0, 10), it(f32::NAN, 0, 5)];
+        assert_eq!(plan_uploads(&items, 20, 1000), vec![1, 2]);
+        assert!(plan_uploads(&[], 100, 10).is_empty());
     }
 }
