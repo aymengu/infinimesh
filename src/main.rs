@@ -1776,6 +1776,8 @@ fn timed<T>(t: &mut PassTimes, id: PassId, f: impl FnOnce() -> T) -> T {
     r
 }
 
+mod gpu_timer;
+
 #[cfg(test)]
 mod pass_times_tests {
     use super::*;
