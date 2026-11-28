@@ -10236,6 +10236,57 @@ mod sculpted_scene_tests {
         lv
     }
 
+    /// Reference allocator that looks past zero-gain first steps: repeatedly takes the (patch, target level) jump of any length
+    /// with the best weighted error removed per extra quad that still fits `budget` (base cost: every patch at level 0).
+    /// On convex tables the best jump is always one level, so it equals `oracle`. Test helper, O(n * levels^2) per pick.
+    fn oracle_lookahead(w: &[f32], tab: &[Vec<f32>], budget: f64) -> Vec<u32> {
+        let mut lv = vec![0u32; w.len()];
+        let mut used = w.len() as f64;
+        loop {
+            let mut best: Option<(f64, usize, u32)> = None;
+            for i in 0..w.len() {
+                let l = lv[i];
+                for t in l + 1..tab[i].len() as u32 {
+                    let extra = level_quads(t) - level_quads(l);
+                    let gain = w[i] as f64 * (tab[i][l as usize] - tab[i][t as usize]) as f64;
+                    if gain > 0.0 && used + extra <= budget && best.map_or(true, |b| gain / extra > b.0) {
+                        best = Some((gain / extra, i, t));
+                    }
+                }
+            }
+            let Some((_, i, t)) = best else { return lv };
+            used += level_quads(t) - level_quads(lv[i]);
+            lv[i] = t;
+        }
+    }
+
+    fn weighted_err(w: &[f32], tab: &[Vec<f32>], lv: &[u32]) -> f64 {
+        (0..w.len()).map(|i| w[i] as f64 * tab[i][lv[i] as usize] as f64).sum()
+    }
+
+    #[test]
+    fn oracle_lookahead_beats_greedy_on_zero_first_step() {
+        let tab = vec![vec![10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0], vec![1.0, 0.5, 0.25, 0.125, 0.0625, 0.03, 0.015]];
+        let w = [1.0f32, 1.0];
+        let (g, l) = (oracle(&w, &tab, 17.0), oracle_lookahead(&w, &tab, 17.0));
+        assert!(weighted_err(&w, &tab, &l) < weighted_err(&w, &tab, &g), "greedy {g:?} lookahead {l:?}");
+        assert_eq!(l, vec![2, 0]);
+    }
+
+    #[test]
+    fn oracle_lookahead_respects_budget_and_equals_greedy_on_convex() {
+        let convex: Vec<Vec<f32>> = (0..6).map(|i| (0..=ML as i32).map(|l| (1.0 + i as f32) * 0.5f32.powi(l)).collect()).collect();
+        let w: Vec<f32> = (0..6).map(|i| 0.3 + 0.1 * i as f32).collect();
+        let nonconvex = vec![vec![10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0], vec![1.0, 0.5, 0.25, 0.125, 0.0625, 0.03, 0.015]];
+        for budget in [6.0, 20.0, 60.0, 150.0, 400.0, 2000.0] {
+            let (g, l) = (oracle(&w, &convex, budget), oracle_lookahead(&w, &convex, budget));
+            assert_eq!(g, l, "budget {budget}");
+            assert!(levels_quads(&l) <= budget.max(6.0));
+            let n = oracle_lookahead(&[1.0, 1.0], &nonconvex, budget.min(100.0).max(2.0));
+            assert!(levels_quads(&n) <= budget.min(100.0).max(2.0));
+        }
+    }
+
     fn quads_at(score: &dyn Fn(&[u32]) -> f64, alloc: &dyn Fn(f64) -> Vec<u32>, target: f64) -> Option<f64> {
         let (lo, hi) = (200.0f64, 1e8f64);
         if score(&alloc(hi)) > target {
