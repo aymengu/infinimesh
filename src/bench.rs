@@ -136,7 +136,7 @@ pub const BENCH_MIN_PATCHES: usize = 1500;
 pub const BENCH_BUDGET_PER_QUAD: f64 = 16.0;
 /// Default orbit radius in half bounding-box diagonals.
 pub const BENCH_RADIUS: f32 = 2.5;
-const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD] [--radius HALF_DIAGONALS]";
+const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD] [--radius HALF_DIAGONALS] [--frames N]";
 
 /// Parsed `--bench model.obj [out.csv] [--budget N]` command line.
 #[derive(Debug, PartialEq)]
@@ -147,6 +147,8 @@ pub struct BenchArgs {
     pub budget: f64,
     /// Orbit radius in half bounding-box diagonals (finite, > 0); default `BENCH_RADIUS`.
     pub radius: f32,
+    /// Cameras per orbit (camera speed = 1 / frames; integer 2..=2000); default `BENCH_FRAMES`.
+    pub frames: usize,
 }
 
 /// `args` as given by `std::env::args()` (program name first). None when the command is not `--bench`; Some(Err) when the
@@ -157,6 +159,7 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
     }
     let mut budget = BENCH_BUDGET_PER_QUAD;
     let mut radius = BENCH_RADIUS;
+    let mut frames = BENCH_FRAMES;
     let mut pos: Vec<&String> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -172,13 +175,19 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
                 None => return Some(Err(format!("--radius needs a number > 0; {BENCH_USAGE}"))),
             }
             i += 2;
+        } else if args[i] == "--frames" {
+            match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()).filter(|v| (2..=2000).contains(v)) {
+                Some(v) => frames = v,
+                None => return Some(Err(format!("--frames needs an integer 2..=2000; {BENCH_USAGE}"))),
+            }
+            i += 2;
         } else {
             pos.push(&args[i]);
             i += 1;
         }
     }
     Some(match (pos.first(), pos.get(1), pos.get(2)) {
-        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget, radius }),
+        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget, radius, frames }),
         (None, ..) => Err(BENCH_USAGE.to_string()),
         _ => Err(format!("too many arguments; {BENCH_USAGE}")),
     })
@@ -403,14 +412,20 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_bench_args(&a(&["x"])), None);
         assert_eq!(parse_bench_args(&a(&["x", "m.obj"])), None);
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0, radius: 2.5 })));
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0, radius: 2.5 })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0, radius: 2.5, frames: BENCH_FRAMES })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0, radius: 2.5, frames: BENCH_FRAMES })));
         let b = parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "24", "o.csv"])).unwrap().unwrap();
         assert_eq!((b.budget, b.out.as_deref()), (24.0, Some("o.csv")));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "0.5"])), Some(Err(_))));
         let r = parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius", "0.9"])).unwrap().unwrap();
         assert_eq!((r.radius, r.budget), (0.9, 16.0));
+        let f = parse_bench_args(&a(&["x", "--bench", "m.obj", "--frames", "120"])).unwrap().unwrap();
+        assert_eq!((f.frames, f.budget), (120, 16.0));
+        for bad in ["0", "1", "2001", "abc", "-5"] {
+            assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--frames", bad])), Some(Err(_))), "{bad}");
+        }
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--frames"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius", "0"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench"])), Some(Err(_))));
