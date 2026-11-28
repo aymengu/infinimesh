@@ -20,3 +20,6 @@ lto = "fat"
 codegen-units = 1
 incremental = false
 panic = "unwind"
+
+[dev-dependencies]
+naga = { version = "22.1", features = ["wgsl-in"] }
