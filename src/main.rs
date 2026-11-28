@@ -5282,4 +5282,21 @@ mod layout_tests {
         assert_eq!(std::mem::size_of::<Uniforms>(), total * 4);
         assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
     }
+
+    fn wgsl_const(src: &str, name: &str) -> usize {
+        let key = format!("const {name}: u32 = ");
+        let i = src.find(&key).unwrap_or_else(|| panic!("missing {name}")) + key.len();
+        let rest = &src[i..];
+        rest[..rest.find('u').unwrap()].trim().parse().unwrap()
+    }
+
+    #[test]
+    fn indirect_args_constants_agree() {
+        let cull = include_str!("cull.wgsl");
+        assert_eq!(wgsl_const(cull, "NL"), NL, "NL");
+        assert_eq!(wgsl_const(cull, "STAT"), STAT_BASE, "STAT");
+        assert!(ARGS_U32 >= NL * 5, "args too small for {NL} levels");
+        assert!(ARGS_U32 >= STAT_BASE + 4, "args too small for 4 stat counters");
+        assert!(STAT_BASE >= NL * 5, "stats overlap draw args");
+    }
 }
