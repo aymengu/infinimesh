@@ -2094,11 +2094,20 @@ fn level_quads(level: u32) -> f64 {
 /// improving at `TILE_LEVEL`, because detail below the stored tile resolution is interpolated, not real. Bad values give 0.
 #[allow(dead_code)]
 fn geom_err_at_level(info: &PatchSelfInfo, level: u32) -> f32 {
+    geom_err_at_level_decay(info, level, 0.5)
+}
+
+/// `geom_err_at_level` with the per-level error ratio `decay` (0.5 = the SAGE default, 0.25 = ideal chord error, close to 1 =
+/// error that refinement barely removes, see the measured values in docs/DECISIONS.md). `decay` is clamped to 0.01..=1, NaN
+/// counts as 0.5.
+#[allow(dead_code)]
+fn geom_err_at_level_decay(info: &PatchSelfInfo, level: u32, decay: f32) -> f32 {
     let e = effective_geom_err(info);
     if e == 0.0 {
         return 0.0;
     }
-    e * 0.5f32.powi(level.min(TILE_LEVEL as u32) as i32)
+    let d = if decay.is_nan() { 0.5 } else { decay.clamp(0.01, 1.0) };
+    e * d.powi(level.min(TILE_LEVEL as u32) as i32)
 }
 
 /// SAGE: `geom_err` made conservative for records that may be wrong. Factor 1 + 0.5 * u + 0.5 * a with u = uncertainty / 255 and
@@ -2117,15 +2126,27 @@ fn effective_geom_err(info: &PatchSelfInfo) -> f32 {
 /// non-finite importance counts as 0.
 #[allow(dead_code)]
 fn refine_gain(info: &PatchSelfInfo, level: u32, importance: f32) -> f32 {
+    refine_gain_decay(info, level, importance, 0.5)
+}
+
+/// `refine_gain` with an explicit error `decay`.
+#[allow(dead_code)]
+fn refine_gain_decay(info: &PatchSelfInfo, level: u32, importance: f32, decay: f32) -> f32 {
     let w = if importance.is_finite() { importance.max(0.0) } else { 0.0 };
-    w * (geom_err_at_level(info, level) - geom_err_at_level(info, level + 1))
+    w * (geom_err_at_level_decay(info, level, decay) - geom_err_at_level_decay(info, level + 1, decay))
 }
 
 /// Marginal utility of one more level: `refine_gain` per extra quad (4^(level+1) - 4^level). The allocator refines the patch
 /// with the highest value first.
 #[allow(dead_code)]
 fn refine_utility(info: &PatchSelfInfo, level: u32, importance: f32) -> f64 {
-    refine_gain(info, level, importance) as f64 / (level_quads(level + 1) - level_quads(level))
+    refine_utility_decay(info, level, importance, 0.5)
+}
+
+/// `refine_utility` with an explicit error `decay`.
+#[allow(dead_code)]
+fn refine_utility_decay(info: &PatchSelfInfo, level: u32, importance: f32, decay: f32) -> f64 {
+    refine_gain_decay(info, level, importance, decay) as f64 / (level_quads(level + 1) - level_quads(level))
 }
 
 /// SAGE allocator input: what the patch knows about itself, its visual importance (0..1) and camera distance (world units).
@@ -2185,13 +2206,20 @@ impl Ord for RefineStep {
 /// the budget, all levels are 0. Deterministic. Not wired.
 #[allow(dead_code)]
 fn allocate_levels(patches: &[SagePatch], quad_budget: f64) -> Vec<u32> {
+    allocate_levels_decay(patches, quad_budget, 0.5)
+}
+
+/// `allocate_levels` with an explicit per-level error `decay` (see `geom_err_at_level_decay`). With decay 0.5 the result is
+/// identical to `allocate_levels`. Not wired.
+#[allow(dead_code)]
+fn allocate_levels_decay(patches: &[SagePatch], quad_budget: f64, decay: f32) -> Vec<u32> {
     let mut levels = vec![0u32; patches.len()];
     let mut used = patches.len() as f64;
     let mut heap = std::collections::BinaryHeap::new();
     let push = |heap: &mut std::collections::BinaryHeap<RefineStep>, idx: usize, level: u32| {
         if level < TILE_LEVEL as u32 {
             let p = &patches[idx];
-            let utility = refine_utility(&p.info, level, p.importance);
+            let utility = refine_utility_decay(&p.info, level, p.importance, decay);
             if utility > 0.0 {
                 heap.push(RefineStep { utility, idx, level });
             }
@@ -9169,5 +9197,57 @@ mod fit_decay_tests {
             eprintln!("{name} | {:.3} | {:.3} | {:.5}", d_all / c, d_low / c, floor / c);
             assert!(d_all / c > 0.0 && d_all / c <= 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod decay_allocator_tests {
+    use super::*;
+
+    fn scene(n: usize, seed: u64) -> Vec<SagePatch> {
+        let mut s = seed;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        (0..n)
+            .map(|_| SagePatch {
+                info: PatchSelfInfo { geom_err: 0.05 + 4.0 * r() * r(), disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 },
+                importance: r(),
+                distance: 1.0 + 60.0 * r(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_decay_is_identical_to_the_plain_allocator() {
+        for seed in 1..5 {
+            let p = scene(200, seed);
+            for budget in [300.0, 5_000.0, 400_000.0] {
+                assert_eq!(allocate_levels_decay(&p, budget, 0.5), allocate_levels(&p, budget));
+            }
+        }
+        let i = scene(1, 3)[0].info;
+        assert_eq!(geom_err_at_level_decay(&i, 4, 0.5), geom_err_at_level(&i, 4));
+        assert_eq!(refine_utility_decay(&i, 2, 0.7, 0.5), refine_utility(&i, 2, 0.7));
+    }
+
+    #[test]
+    fn budget_holds_for_any_decay_and_bad_decay_is_safe() {
+        let p = scene(200, 7);
+        for decay in [0.0, 0.01, 0.25, 0.8, 0.95, 1.0, 5.0, f32::NAN, -1.0] {
+            for budget in [200.0, 4_000.0, 90_000.0] {
+                assert!(levels_quads(&allocate_levels_decay(&p, budget, decay)) <= budget, "decay {decay}");
+            }
+        }
+    }
+
+    #[test]
+    fn slower_decay_spreads_the_budget_over_more_patches_at_low_levels() {
+        // With decay near 1 refinement barely helps, so a deep level is a worse buy than level 1 on another patch.
+        let p = scene(300, 11);
+        let (fast, slow) = (allocate_levels_decay(&p, 20_000.0, 0.25), allocate_levels_decay(&p, 20_000.0, 0.9));
+        let deep = |l: &[u32]| l.iter().cloned().max().unwrap_or(0);
+        assert!(deep(&slow) <= deep(&fast), "{} {}", deep(&slow), deep(&fast));
     }
 }
