@@ -218,5 +218,15 @@
    "src/bench.rs"
   ],
   "note": "all measured results come from one unit cube and one run; add generated sphere/bumpy OBJ inputs and a multi-run spread so conclusions do not rest on one scene"
+ },
+ {
+  "key": "sage-cull-caps",
+  "title": "Wire SAGE levels into the renderer: per-patch level cap buffer in cull (default off)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/main.rs",
+   "tests/shaders.rs"
+  ],
+  "note": "README: allocator is CPU-only, renderer runs the original path. Add a read-only caps[pid] buffer (default 0xFFFFFFFF = no cap) so cull limits d+lt to min(lmax, caps[pid]); fill it from the allocator in modes B-F; HUD shows capped patch count; flag off must be byte-identical. Cannot run a GPU in CI: naga validation + CPU model tests only."
  }
 ]
