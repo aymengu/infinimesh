@@ -630,7 +630,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
     let budget = (1024u64 << 20).min(maxb);
     let d = 256u32;
     let tile_bytes = tile_bytes(d);
-    let max_tiles = ((budget / tile_bytes).min(pc as u64)).max(1) as u32;
+    let max_tiles = max_tiles_for(budget, tile_bytes, pc);
     let disp_bytes = max_tiles as u64 * tile_bytes;
 
     let mut vdata: Vec<[f32; 4]> = Vec::with_capacity(mesh.pos.len() * 2);
@@ -1636,6 +1636,11 @@ fn accumulate_origin(origin: glam::DVec3, shift: Vec3) -> glam::DVec3 {
 /// Bytes of one displacement tile: (d+1)^2 f16 texels rounded up to an even count (two per u32), matching `stride` in brush.wgsl.
 fn tile_bytes(d: u32) -> u64 {
     (((d + 1) * (d + 1) + 1) & !1) as u64 * 2
+}
+
+/// Number of displacement tiles that fit in `budget` bytes, capped at one per patch, at least 1.
+fn max_tiles_for(budget: u64, tile_bytes: u64, patch_count: u32) -> u32 {
+    ((budget / tile_bytes.max(1)).min(patch_count as u64)).max(1) as u32
 }
 
 fn human(n: f64) -> String {
@@ -5176,5 +5181,23 @@ mod tile_size_tests {
     #[test]
     fn brush_shader_uses_even_stride() {
         assert!(include_str!("brush.wgsl").contains("(texels + 1u) & ~1u"));
+    }
+}
+
+#[cfg(test)]
+mod max_tiles_tests {
+    use super::*;
+
+    #[test]
+    fn about_8k_tiles_per_gib_at_d256() {
+        let n = max_tiles_for(1024 << 20, tile_bytes(256), 1_000_000);
+        assert!((8000..8300).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn capped_by_patch_count_and_never_zero() {
+        assert_eq!(max_tiles_for(1 << 30, tile_bytes(256), 100), 100);
+        assert_eq!(max_tiles_for(0, tile_bytes(256), 100), 1);
+        assert_eq!(max_tiles_for(1 << 30, tile_bytes(256), 0), 1);
     }
 }
