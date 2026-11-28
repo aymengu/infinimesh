@@ -1676,6 +1676,41 @@ fn max_tiles_for(budget: u64, tile_bytes: u64, patch_count: u32) -> u32 {
     ((budget / tile_bytes.max(1)).min(patch_count as u64)).max(1) as u32
 }
 
+/// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
+/// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
+/// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
+#[allow(dead_code)]
+const PAGE_SLOT_MAX: u32 = 0x00FF_FFFE;
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageEntry {
+    slot: u32,
+    level: u32,
+    flags: u32,
+}
+
+#[allow(dead_code)]
+impl PageEntry {
+    fn res(self) -> u32 {
+        32 << self.level
+    }
+
+    /// None when a field does not fit (slot above PAGE_SLOT_MAX, level above 7, flags above 31).
+    fn pack(self) -> Option<u32> {
+        if self.slot > PAGE_SLOT_MAX || self.level > 7 || self.flags > 31 {
+            return None;
+        }
+        Some(self.slot | (self.level << 24) | (self.flags << 27))
+    }
+
+    fn unpack(w: u32) -> Option<PageEntry> {
+        if w == NO_TILE {
+            return None;
+        }
+        Some(PageEntry { slot: w & 0x00FF_FFFF, level: (w >> 24) & 7, flags: w >> 27 })
+    }
+}
+
 /// One quadtree node of the cull traversal: depth and 64-bit integer tile coordinates.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5859,6 +5894,30 @@ mod queue_wiring_tests {
         let (l, r) = phase2_sizes(u32::MAX, u32::MAX, true);
         assert_eq!(l, NL as u64 * u32::MAX as u64 * 16, "no u32 overflow for huge counts");
         assert_eq!(r, u32::MAX as u64 * 4);
+    }
+
+    #[test]
+    fn page_entry_roundtrips_and_keeps_no_tile_free() {
+        for level in 0..=7u32 {
+            for &slot in &[0u32, 1, 8191, PAGE_SLOT_MAX] {
+                for &flags in &[0u32, 1, 31] {
+                    let e = PageEntry { slot, level, flags };
+                    let w = e.pack().unwrap();
+                    assert_ne!(w, NO_TILE);
+                    assert_eq!(PageEntry::unpack(w), Some(e));
+                }
+            }
+        }
+        assert_eq!(PageEntry::unpack(NO_TILE), None);
+        assert_eq!(PageEntry { slot: 0, level: 3, flags: 0 }.res(), 256);
+        assert_eq!(PageEntry { slot: 0, level: 0, flags: 0 }.res(), 32);
+    }
+
+    #[test]
+    fn page_entry_rejects_overflowing_fields() {
+        assert_eq!(PageEntry { slot: PAGE_SLOT_MAX + 1, level: 0, flags: 0 }.pack(), None);
+        assert_eq!(PageEntry { slot: 0, level: 8, flags: 0 }.pack(), None);
+        assert_eq!(PageEntry { slot: 0, level: 0, flags: 32 }.pack(), None);
     }
 
     #[test]
