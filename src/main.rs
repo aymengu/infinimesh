@@ -11130,6 +11130,27 @@ mod tile_descriptor_tests {
         assert!(c.curvature == 0.0 && c.geom_err < 1e-6 && (c.disp_max - 0.7).abs() < 1e-6);
     }
 
+    /// Cost of one descriptor on the engine tile size (257x257, max_level 8). Run with
+    /// `cargo test --release tile_descriptor_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tile_descriptor_timing() {
+        let res = 257;
+        let tile: Vec<f32> = (0..res * res)
+            .map(|i| 0.1 * ((i % res) as f32 * 0.21).sin() + 0.05 * ((i / res) as f32 * 0.37).sin())
+            .collect();
+        let _ = tile_descriptor(&tile, res, 8, 1.0);
+        let n = 5;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f32;
+        for _ in 0..n {
+            acc += tile_descriptor(std::hint::black_box(&tile), res, 8, 1.0).geom_err;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        eprintln!("tile_descriptor 257x257 max_level 8: {ms:.2} ms per tile (acc {acc})");
+        assert!(ms.is_finite());
+    }
+
     #[test]
     fn roundtrips_through_pack_within_f16() {
         let i = tile_descriptor(&sine(33, 3.0, 0.2), 33, 5, 1.5);
