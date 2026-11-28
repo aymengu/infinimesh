@@ -1729,6 +1729,84 @@ fn blend_for(low: bool) -> f32 {
     if low { 0.25 } else { 0.75 }
 }
 
+/// Passes whose CPU encode time is tracked (see `PassTimes`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PassId {
+    Hiz = 0,
+    Cull = 1,
+    Render = 2,
+    Brush = 3,
+}
+
+/// Per-pass CPU time spent encoding commands, in microseconds: last value and an EMA (factor 0.1; the first sample seeds it).
+/// Encode time only, not submit or GPU time. Non-finite or negative samples are ignored.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default, Debug)]
+struct PassTimes {
+    ema_us: [f64; 4],
+    last_us: [f64; 4],
+    seen: [bool; 4],
+}
+
+#[allow(dead_code)]
+impl PassTimes {
+    fn record(&mut self, id: PassId, us: f64) {
+        if !us.is_finite() || us < 0.0 {
+            return;
+        }
+        let i = id as usize;
+        self.ema_us[i] = if self.seen[i] { self.ema_us[i] * 0.9 + us * 0.1 } else { us };
+        self.seen[i] = true;
+        self.last_us[i] = us;
+    }
+
+    /// Sum of the four EMAs.
+    fn total_us(&self) -> f64 {
+        self.ema_us.iter().sum()
+    }
+}
+
+/// Runs `f` and records its wall time under `id`.
+#[allow(dead_code)]
+fn timed<T>(t: &mut PassTimes, id: PassId, f: impl FnOnce() -> T) -> T {
+    let t0 = std::time::Instant::now();
+    let r = f();
+    t.record(id, t0.elapsed().as_secs_f64() * 1e6);
+    r
+}
+
+#[cfg(test)]
+mod pass_times_tests {
+    use super::*;
+
+    #[test]
+    fn pass_times_ema_converges_and_ignores_bad_samples() {
+        let mut t = PassTimes::default();
+        t.record(PassId::Cull, 100.0);
+        assert_eq!(t.ema_us[1], 100.0);
+        for _ in 0..200 {
+            t.record(PassId::Cull, 50.0);
+        }
+        assert!((t.ema_us[1] - 50.0).abs() < 1e-3, "{}", t.ema_us[1]);
+        let before = t;
+        t.record(PassId::Cull, f64::NAN);
+        t.record(PassId::Cull, -1.0);
+        t.record(PassId::Cull, f64::INFINITY);
+        assert_eq!((t.ema_us, t.last_us), (before.ema_us, before.last_us));
+        t.record(PassId::Hiz, 10.0);
+        assert!((t.total_us() - (t.ema_us[1] + 10.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timed_returns_value_and_records() {
+        let mut t = PassTimes::default();
+        let v = timed(&mut t, PassId::Render, || (0..1000u64).sum::<u64>());
+        assert_eq!(v, 499_500);
+        assert!(t.seen[2] && t.last_us[2] >= 0.0 && !t.seen[0]);
+    }
+}
+
 /// `Uniforms::cfg4` for the blend toggle: x = `blend_for(low)`, the rest reserved (0).
 #[allow(dead_code)]
 fn cfg4_for(low: bool) -> [f32; 4] {
