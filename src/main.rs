@@ -2462,6 +2462,133 @@ fn allocate_levels_capped(patches: &[SagePatch], quad_budget: f64, decay: f32, f
     levels
 }
 
+/// SAGE experiment modes (research framework): A original distance LOD over every patch, B distance LOD over visible patches only,
+/// C self-describing (`allocate_levels`, model decay 0.5), D perceptual (`allocate_levels_floor` with the configured decay and
+/// floor), E temporal (`allocate_levels_stable` on top of C), F full (stop-rule caps from `stop_level` + step limiter).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SageMode {
+    Original,
+    ImprovedLod,
+    SelfDescribing,
+    Perceptual,
+    Temporal,
+    Full,
+}
+
+impl SageMode {
+    #[allow(dead_code)]
+    const ALL: [SageMode; 6] = [SageMode::Original, SageMode::ImprovedLod, SageMode::SelfDescribing, SageMode::Perceptual, SageMode::Temporal, SageMode::Full];
+
+    /// "A".."F" (case-insensitive) or the lower-case name (`original`, `improved`, `self`, `perceptual`, `temporal`, `full`).
+    #[allow(dead_code)]
+    fn from_key(k: &str) -> Option<SageMode> {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "a" | "original" => Some(SageMode::Original),
+            "b" | "improved" => Some(SageMode::ImprovedLod),
+            "c" | "self" => Some(SageMode::SelfDescribing),
+            "d" | "perceptual" => Some(SageMode::Perceptual),
+            "e" | "temporal" => Some(SageMode::Temporal),
+            "f" | "full" => Some(SageMode::Full),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn key(self) -> char {
+        (b'A' + SageMode::ALL.iter().position(|&m| m == self).unwrap_or(0) as u8) as char
+    }
+
+    #[allow(dead_code)]
+    fn label(self) -> &'static str {
+        ["original", "improved LOD", "self-describing", "perceptual", "temporal", "full SAGE"][SageMode::ALL.iter().position(|&m| m == self).unwrap_or(0)]
+    }
+}
+
+/// Knobs shared by every mode of a run (identical conditions): quad budget, error decay and floor fraction for D/F, the pixel
+/// threshold of the stop rule (`px_per_unit`, `min_px`) and the per-frame level step limit of E/F.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct SageRunConfig {
+    budget: f64,
+    decay: f32,
+    floor_frac: f32,
+    px_per_unit: f32,
+    min_px: f32,
+    max_step: u32,
+}
+
+/// One frame of one mode. `cpu_ms` is the wall time of the allocator call (the only non-deterministic field); `cache_hit` is the
+/// fraction of visible patches whose level equals the previous frame's (a proxy for reusable evaluation, 1 on the first frame);
+/// `pop` is `pop_score` with every patch weighing 1 (level changes per patch); `weighted_error` is measured error x importance.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct SageFrameMetrics {
+    mode: SageMode,
+    frame: usize,
+    quads: f64,
+    weighted_error: f64,
+    pop: f32,
+    cache_hit: f32,
+    cpu_ms: f64,
+    gpu_ms: Option<f64>,
+}
+
+/// Replays one camera path (`frames[f]` = the patches of frame f, same quads in the same order every frame) through `mode` and
+/// scores each frame with the measured error tables `tabs[i][level]` (levels above the table end use its last entry). Patches with
+/// importance 0 are invisible: modes B-F give them level 0 and they cost nothing (`quads` counts visible patches only), mode A (the
+/// original engine model) does not know and spends on them. Deterministic apart from `cpu_ms`. Budgets: `quads <= max(budget,
+/// visible patch count)` (A: all patches). Not wired.
+#[allow(dead_code)]
+fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig) -> Vec<SageFrameMetrics> {
+    let mut prev: Vec<u32> = Vec::new();
+    let mut out = Vec::with_capacity(frames.len());
+    for (f, all) in frames.iter().enumerate() {
+        let live: Vec<usize> = (0..all.len()).filter(|&i| all[i].importance > 0.0).collect();
+        let p: Vec<SagePatch> = live.iter().map(|&i| all[i]).collect();
+        let prev_live: Vec<u32> = if prev.len() == all.len() { live.iter().map(|&i| prev[i]).collect() } else { Vec::new() };
+        let t0 = std::time::Instant::now();
+        let full: Vec<u32> = match mode {
+            SageMode::Original => distance_lod_levels(all, cfg.budget),
+            _ => {
+                let lv = match mode {
+                    SageMode::ImprovedLod => distance_lod_levels(&p, cfg.budget),
+                    SageMode::SelfDescribing => allocate_levels(&p, cfg.budget),
+                    SageMode::Perceptual => allocate_levels_floor(&p, cfg.budget, cfg.decay, cfg.floor_frac, 0.0),
+                    SageMode::Temporal => allocate_levels_stable(&prev_live, &p, cfg.budget, cfg.max_step),
+                    _ => {
+                        let caps: Vec<u32> = p.iter().map(|x| stop_level(&x.info, cfg.decay, cfg.floor_frac, cfg.px_per_unit, cfg.min_px)).collect();
+                        let target = allocate_levels_capped(&p, cfg.budget, cfg.decay, cfg.floor_frac, &caps);
+                        if prev_live.len() == target.len() {
+                            let lim: Vec<u32> = target.iter().zip(&prev_live).map(|(&t, &q)| t.clamp(q.saturating_sub(cfg.max_step), q + cfg.max_step).min(TILE_LEVEL as u32)).collect();
+                            if levels_quads(&lim) <= cfg.budget.max(p.len() as f64) { lim } else { target }
+                        } else {
+                            target
+                        }
+                    }
+                };
+                let mut full = vec![0u32; all.len()];
+                for (k, &i) in live.iter().enumerate() {
+                    full[i] = lv[k];
+                }
+                full
+            }
+        };
+        let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let at = |i: usize, l: u32| tabs.get(i).and_then(|t| t.get(l as usize).or(t.last())).copied().unwrap_or(0.0) as f64;
+        let weighted_error: f64 = live.iter().map(|&i| all[i].importance as f64 * at(i, full[i])).sum();
+        let (pop, cache_hit) = if prev.len() == full.len() {
+            let hits = live.iter().filter(|&&i| prev[i] == full[i]).count();
+            (pop_score(&prev, &full, &vec![1.0; full.len()]), if live.is_empty() { 1.0 } else { hits as f32 / live.len() as f32 })
+        } else {
+            (0.0, 1.0)
+        };
+        out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None });
+        prev = full;
+    }
+    out
+}
+
 /// Baseline: classic distance LOD. Level = floor(s - log2(distance)) clamped to 0..=TILE_LEVEL, with one global offset `s`
 /// chosen (bisection) as the largest that still fits `quad_budget`. Uses distance only, ignores importance and error.
 /// Non-finite distance counts as infinitely far (level 0); distance below 1e-6 is clamped to 1e-6.
@@ -9623,6 +9750,73 @@ mod limit_reference_tests {
         let f = limit_patch_reference(&m, 10, 1);
         let r = f((0.5, 0.5)).length();
         assert!(r > 0.9 && r < 1.0, "{r}");
+    }
+}
+
+#[cfg(test)]
+mod sage_modes_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    #[test]
+    fn mode_keys_roundtrip() {
+        for (i, m) in SageMode::ALL.iter().enumerate() {
+            assert_eq!(SageMode::from_key(&m.key().to_string()), Some(*m));
+            assert_eq!(SageMode::from_key(&m.key().to_ascii_lowercase().to_string()), Some(*m));
+            assert_eq!(m.key() as u8, b'A' + i as u8);
+            assert!(!m.label().is_empty());
+        }
+        assert_eq!(SageMode::from_key(" Full "), Some(SageMode::Full));
+        assert_eq!(SageMode::from_key("g"), None);
+    }
+
+    #[test]
+    fn same_path_same_rows_budget_held_and_table_printed() {
+        eprintln!("cage mode | mean quads | sum weighted err | sum pop | mean cache hit | mean cpu ms (budget 5000, 12 frames orbit)");
+        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1 };
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let tabs: Vec<Vec<f32>> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), 5)
+                })
+                .collect();
+            let frames: Vec<Vec<SagePatch>> = (0..12)
+                .map(|k| {
+                    let a = k as f32 * 0.09;
+                    let eye = Vec3::new(3.0 * a.cos() + 3.0 * a.sin(), 2.0, -3.0 * a.sin() + 3.0 * a.cos());
+                    cage_patches(&m, &infos, eye, 1.0, 1080.0)
+                })
+                .collect();
+            for mode in SageMode::ALL {
+                let (r1, r2) = (run_sage_path(mode, &frames, &tabs, &cfg), run_sage_path(mode, &frames, &tabs, &cfg));
+                assert_eq!(r1.len(), frames.len());
+                for (a, b) in r1.iter().zip(&r2) {
+                    assert_eq!((a.quads, a.weighted_error, a.pop, a.cache_hit), (b.quads, b.weighted_error, b.pop, b.cache_hit));
+                    assert!(a.quads <= cfg.budget.max(frames[0].len() as f64), "{name} {mode:?} quads {}", a.quads);
+                    assert!(a.quads > 0.0);
+                    assert!(a.weighted_error.is_finite() && a.cache_hit >= 0.0 && a.cache_hit <= 1.0);
+                }
+                let n = r1.len() as f64;
+                eprintln!(
+                    "{name} {} {} | {:.0} | {:.3} | {:.0} | {:.3} | {:.3}",
+                    mode.key(),
+                    mode.label(),
+                    r1.iter().map(|x| x.quads).sum::<f64>() / n,
+                    r1.iter().map(|x| x.weighted_error).sum::<f64>(),
+                    r1.iter().map(|x| x.pop as f64).sum::<f64>(),
+                    r1.iter().map(|x| x.cache_hit as f64).sum::<f64>() / n,
+                    r1.iter().map(|x| x.cpu_ms).sum::<f64>() / n
+                );
+            }
+            // Original is exactly the distance LOD over all patches
+            let a = run_sage_path(SageMode::Original, &frames, &tabs, &cfg);
+            assert_eq!(a[0].quads, levels_quads(&distance_lod_levels(&frames[0], cfg.budget)));
+        }
     }
 }
 
