@@ -9321,3 +9321,69 @@ mod sage_measured_score_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod floor_predictor_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    fn pearson(a: &[f64], b: &[f64]) -> f64 {
+        let n = a.len() as f64;
+        let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+        let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+        for i in 0..a.len() {
+            sab += (a[i] - ma) * (b[i] - mb);
+            saa += (a[i] - ma).powi(2);
+            sbb += (b[i] - mb).powi(2);
+        }
+        if saa <= 0.0 || sbb <= 0.0 { 0.0 } else { sab / (saa * sbb).sqrt() }
+    }
+
+    fn ranks(v: &[f64]) -> Vec<f64> {
+        let mut idx: Vec<usize> = (0..v.len()).collect();
+        idx.sort_by(|&a, &b| v[a].total_cmp(&v[b]));
+        let mut r = vec![0.0; v.len()];
+        for (rank, &i) in idx.iter().enumerate() {
+            r[i] = rank as f64;
+        }
+        r
+    }
+
+    #[test]
+    fn correlation_helpers() {
+        let a = [1.0, 2.0, 3.0, 4.0];
+        assert!((pearson(&a, &[2.0, 4.0, 6.0, 8.0]) - 1.0).abs() < 1e-12);
+        assert!((pearson(&a, &[8.0, 6.0, 4.0, 2.0]) + 1.0).abs() < 1e-12);
+        assert_eq!(pearson(&a, &[1.0; 4]), 0.0);
+        assert_eq!(ranks(&[10.0, 30.0, 20.0]), vec![0.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn does_geom_err_predict_the_measured_floor() {
+        eprintln!("cage | pearson(geom_err, floor) spearman | pearson(curvature, floor) spearman | mean floor / mean geom_err");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let floor: Vec<f64> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), 5)[5] as f64
+                })
+                .collect();
+            let ge: Vec<f64> = infos.iter().map(|i| i.geom_err as f64).collect();
+            let cu: Vec<f64> = infos.iter().map(|i| i.curvature as f64).collect();
+            let (rf, rg, rc) = (ranks(&floor), ranks(&ge), ranks(&cu));
+            eprintln!(
+                "{name} | {:.2} {:.2} | {:.2} {:.2} | {:.3}",
+                pearson(&ge, &floor),
+                pearson(&rg, &rf),
+                pearson(&cu, &floor),
+                pearson(&rc, &rf),
+                floor.iter().sum::<f64>() / ge.iter().sum::<f64>().max(1e-12)
+            );
+            assert!(floor.iter().all(|x| x.is_finite()) && ge.iter().all(|x| x.is_finite()));
+        }
+    }
+}
