@@ -2443,6 +2443,42 @@ fn cage_patches(m: &Mesh, infos: &[PatchSelfInfo], eye: Vec3, fov_y: f32, screen
         .collect()
 }
 
+/// SAGE: measured error of what is actually drawn. For each level 0..=`max_level` (max 10) the patch surface
+/// (`eval_pos_blend_cpu`, blend 0.75 as in the shader) is sampled at the vertices of a 2^L x 2^L cell lattice and interpolated
+/// bilinearly inside each cell; the result is the largest distance to `reference` over a test lattice of max(4 * 2^L, 16) points
+/// per axis (capped at 256), divided by `patch_s_cpu` so patches of any size compare. Because the drawn surface itself differs
+/// from `reference`, the series ends in a floor instead of reaching 0. Non-finite samples are skipped. Length max_level + 1.
+/// Pure measurement for calibrating the error model; not wired.
+#[allow(dead_code)]
+fn measured_level_errors(p: &[Vec3; 4], n: &[Vec3; 4], reference: &dyn Fn((f32, f32)) -> Vec3, max_level: u32) -> Vec<f32> {
+    let sc = patch_s_cpu(p);
+    (0..=max_level.min(10))
+        .map(|l| {
+            let c = 1usize << l;
+            let verts: Vec<Vec3> = (0..(c + 1) * (c + 1))
+                .map(|k| eval_pos_blend_cpu(p, n, ((k % (c + 1)) as f32 / c as f32, (k / (c + 1)) as f32 / c as f32), 0.75))
+                .collect();
+            let t = (4 * c).max(16).min(256);
+            let mut mx = 0.0f32;
+            for j in 0..=t {
+                for i in 0..=t {
+                    let (u, v) = (i as f32 / t as f32, j as f32 / t as f32);
+                    let (ci, cj) = (((u * c as f32) as usize).min(c - 1), ((v * c as f32) as usize).min(c - 1));
+                    let (fu, fv) = (u * c as f32 - ci as f32, v * c as f32 - cj as f32);
+                    let at = |a: usize, b: usize| verts[b * (c + 1) + a];
+                    let top = at(ci, cj).lerp(at(ci + 1, cj), fu);
+                    let bot = at(ci, cj + 1).lerp(at(ci + 1, cj + 1), fu);
+                    let d = top.lerp(bot, fv).distance(reference((u, v)));
+                    if d.is_finite() {
+                        mx = mx.max(d);
+                    }
+                }
+            }
+            if sc.is_finite() { mx / sc } else { 0.0 }
+        })
+        .collect()
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -9015,5 +9051,49 @@ mod sage_real_cage_tests {
             e.iter().cloned().fold(0.0f32, f32::max) / (e.iter().sum::<f32>() / e.len() as f32).max(1e-9)
         };
         assert!(spread(&cage(12, 0.35)) > spread(&cage(12, 0.0)));
+    }
+}
+
+#[cfg(test)]
+mod measured_error_tests {
+    use super::*;
+
+    fn sphere_quad() -> ([Vec3; 4], [Vec3; 4]) {
+        let pt = |u: f32, v: f32| Vec3::new(0.3 + 0.8 * u, -0.4 + 0.8 * v, 1.0).normalize();
+        let c = [pt(0.0, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)];
+        (c, c)
+    }
+
+    #[test]
+    fn non_increasing_against_the_sphere() {
+        let (p, n) = sphere_quad();
+        let pt = |u: f32, v: f32| Vec3::new(0.3 + 0.8 * u, -0.4 + 0.8 * v, 1.0).normalize();
+        let e = measured_level_errors(&p, &n, &|uv| pt(uv.0, uv.1), 6);
+        assert_eq!(e.len(), 7);
+        for l in 0..6 {
+            assert!(e[l + 1] <= e[l] * 1.02 + 1e-7, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn about_four_times_per_level_against_its_own_smooth_surface() {
+        let (p, n) = sphere_quad();
+        let own = |uv: (f32, f32)| eval_pos_blend_cpu(&p, &n, uv, 0.75);
+        let e = measured_level_errors(&p, &n, &own, 6);
+        for l in 2..5 {
+            let r = e[l] / e[l + 1];
+            assert!(r > 3.0 && r < 5.0, "level {l}: ratio {r} in {e:?}");
+        }
+    }
+
+    #[test]
+    fn flat_patch_gives_zeros_and_degenerate_stays_finite() {
+        let p = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let e = measured_level_errors(&p, &[Vec3::Z; 4], &|uv| Vec3::new(uv.0, uv.1, 0.0), 4);
+        assert!(e.iter().all(|&x| x < 1e-6), "{e:?}");
+        let z = [Vec3::ZERO; 4];
+        for x in measured_level_errors(&z, &z, &|_| Vec3::ZERO, 3) {
+            assert!(x.is_finite());
+        }
     }
 }
