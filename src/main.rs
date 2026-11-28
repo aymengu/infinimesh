@@ -8947,3 +8947,73 @@ mod cage_patches_tests {
         assert!(cage_patches(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, &[], Vec3::Z, 1.0, 100.0).is_empty());
     }
 }
+
+#[cfg(test)]
+mod sage_real_cage_tests {
+    use super::*;
+
+    /// Cube-sphere quad cage, `p` x `p` quads per face. `bump` = 0 gives a unit sphere, >0 modulates the radius by direction so
+    /// the quads bend very differently. Normals are the numeric gradient of |x| - r(x/|x|), so they are exact for the shape.
+    fn cage(p: usize, bump: f32) -> Mesh {
+        let r = |d: Vec3| 1.0 + bump * (5.0 * d.x).sin() * (4.0 * d.y + 1.0).cos() * (3.0 * d.z).sin();
+        let f = |x: Vec3| x.length() - r(x.normalize_or_zero());
+        let nrm_at = |x: Vec3| {
+            let e = 1e-3;
+            Vec3::new(f(x + Vec3::X * e) - f(x - Vec3::X * e), f(x + Vec3::Y * e) - f(x - Vec3::Y * e), f(x + Vec3::Z * e) - f(x - Vec3::Z * e)).normalize_or_zero()
+        };
+        let axes = [(Vec3::X, Vec3::Y, Vec3::Z), (-Vec3::X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::Z, Vec3::X), (-Vec3::Y, Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X, Vec3::Y), (-Vec3::Z, Vec3::Y, Vec3::X)];
+        let (mut pos, mut nrm, mut quads) = (vec![], vec![], vec![]);
+        for (n, u, v) in axes {
+            let base = pos.len() as u32;
+            for j in 0..=p {
+                for i in 0..=p {
+                    let d = (n + u * (2.0 * i as f32 / p as f32 - 1.0) + v * (2.0 * j as f32 / p as f32 - 1.0)).normalize();
+                    let x = d * r(d);
+                    pos.push(x);
+                    nrm.push(nrm_at(x));
+                }
+            }
+            let w = p as u32 + 1;
+            for j in 0..p as u32 {
+                for i in 0..p as u32 {
+                    quads.push([base + j * w + i, base + j * w + i + 1, base + (j + 1) * w + i + 1, base + (j + 1) * w + i]);
+                }
+            }
+        }
+        Mesh { pos, nrm, quads }
+    }
+
+    #[test]
+    fn allocator_beats_distance_lod_on_two_real_cages() {
+        eprintln!("cage eye budget | err_alloc err_base gain | quads_alloc quads_base | live patches");
+        let cages = [("sphere", cage(12, 0.0)), ("bumpy", cage(12, 0.35))];
+        let eyes = [Vec3::new(0.0, 0.0, 4.0), Vec3::new(3.0, 2.0, 3.0), Vec3::new(0.5, -0.5, 1.8)];
+        for (name, m) in &cages {
+            let infos = mesh_self_infos(m);
+            assert_eq!(infos.len(), 6 * 144);
+            for (k, &eye) in eyes.iter().enumerate() {
+                let all = cage_patches(m, &infos, eye, 1.0, 1080.0);
+                // Fair to the baseline: both only see patches that survive back-face / behind-camera culling (the engine culls those anyway).
+                let p: Vec<SagePatch> = all.iter().copied().filter(|x| x.importance > 0.0).collect();
+                let live = p.len();
+                assert!(live > 0 && live < all.len(), "{name} eye {k}: live {live}");
+                for budget in [3_000.0, 30_000.0, 300_000.0] {
+                    let (a, b) = (allocate_levels(&p, budget), distance_lod_levels(&p, budget));
+                    let (ea, eb) = (weighted_error(&p, &a), weighted_error(&p, &b));
+                    eprintln!("{name} {k} {budget} | {ea:.4} {eb:.4} {:.0}% | {} {} | {live}", (1.0 - ea / eb.max(1e-12)) * 100.0, levels_quads(&a), levels_quads(&b));
+                    assert!(levels_quads(&a) <= budget && levels_quads(&b) <= budget);
+                    assert!(ea <= eb + 1e-12, "{name} eye {k} budget {budget}: {ea} > {eb}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bumpy_cage_has_a_wider_error_spread_than_the_sphere() {
+        let spread = |m: &Mesh| {
+            let e: Vec<f32> = mesh_self_infos(m).iter().map(|i| i.geom_err).collect();
+            e.iter().cloned().fold(0.0f32, f32::max) / (e.iter().sum::<f32>() / e.len() as f32).max(1e-9)
+        };
+        assert!(spread(&cage(12, 0.35)) > spread(&cage(12, 0.0)));
+    }
+}
