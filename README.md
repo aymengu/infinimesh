@@ -8,5 +8,18 @@ one million drawn quads. Sculpting edits a sparse per-patch displacement layer.
 - Contributing / AI agents: `CLAUDE.md`, `docs/QUICK.md`
 - Build: `cargo build --release`, run: `cargo run --release`, tests: `cargo test` (validates every WGSL shader)
 
+## SAGE research layer (Self-Aware Geometry Engine, experimental)
+Question under test: can the engine reach better visual accuracy with less computation by letting each patch describe its own complexity and
+by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no benchmark result is recorded yet.** What exists today:
+
+- **Allocator and metrics (CPU, tested, mostly not yet wired to the renderer):** per-patch self-description (`PatchSelfInfo`), importance-weighted greedy
+  benefit-per-cost level allocation, stop rules, temporal step limiting and visible-set hysteresis, and `run_sage_path`, which replays modes
+  A original / B improved LOD / C self-describing / D perceptual / E temporal / F full SAGE on identical frames.
+- **Timing instrumentation (wired):** per-pass CPU encode times (`PassTimes`, HUD row `enc us ...`) and GPU cull/draw times from timestamp queries
+  (`src/gpu_timer.rs`: 3-slot readback ring, never waits; HUD row `gpu cull .. draw .. ms`, `gpu n/a` when the adapter lacks `TIMESTAMP_QUERY`).
+  With the "Budget controller v2" toggle (key K) the measured GPU time steers the LOD scale (8 ms target).
+- **Benchmark path (in progress):** `src/bench.rs` provides a deterministic closed camera orbit so all modes see identical conditions.
+  Still to come: frames from the path, CSV report, headless `--bench`, live mode switch.
+
 ## Deviations / honest limits
 Detail finer than the 256x256 displacement tile of an edited patch is interpolated, and the patch surface is an approximation of the subdivision limit surface (see `docs/ARCHITECTURE.md`, known weak points).
