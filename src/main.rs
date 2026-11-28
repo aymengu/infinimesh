@@ -2290,6 +2290,70 @@ fn visual_importance(screen_area_px: f32, silhouette: f32, curvature: f32, motio
     (area * shape * motion * centre).clamp(0.0, 1.0)
 }
 
+/// The four factors whose product is `visual_importance` (inspector data: why a patch got its priority).
+/// `limiting` names the smallest factor, i.e. what holds the importance down: 0 area, 1 shape, 2 motion, 3 centre.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PriorityFactors {
+    area: f32,
+    shape: f32,
+    motion: f32,
+    centre: f32,
+    limiting: u8,
+}
+
+/// Same inputs, clamping and formula as `visual_importance`, but returns the factors. All factors are in [0, 1]; any
+/// non-finite input gives all zeros (limiting = 0). Their product (clamped to [0, 1]) equals `visual_importance`.
+#[allow(dead_code)]
+fn explain_priority(screen_area_px: f32, silhouette: f32, curvature: f32, motion_px: f32, centre_dist: f32) -> PriorityFactors {
+    if ![screen_area_px, silhouette, curvature, motion_px, centre_dist].iter().all(|v| v.is_finite()) {
+        return PriorityFactors { area: 0.0, shape: 0.0, motion: 0.0, centre: 0.0, limiting: 0 };
+    }
+    let a = screen_area_px.max(0.0);
+    let k = curvature.max(0.0);
+    let area = a / (a + 500.0);
+    let shape = 0.4 + 0.6 * (0.5 * silhouette.clamp(0.0, 1.0) + 0.5 * k / (k + 1.0));
+    let motion = 0.5 + 0.5 / (1.0 + motion_px.max(0.0) / 16.0);
+    let centre = 1.0 - 0.5 * centre_dist.clamp(0.0, 1.0);
+    let f = [area, shape, motion, centre];
+    let limiting = (0..4).fold(0, |b, i| if f[i] < f[b] { i } else { b }) as u8;
+    PriorityFactors { area, shape, motion, centre, limiting }
+}
+
+#[cfg(test)]
+mod explain_priority_tests {
+    use super::*;
+
+    #[test]
+    fn product_equals_visual_importance_on_a_grid() {
+        for &a in &[0.0f32, 1.0, 50.0, 500.0, 1e5] {
+            for &s in &[0.0f32, 0.5, 1.0] {
+                for &k in &[0.0f32, 0.3, 5.0] {
+                    for &mo in &[0.0f32, 4.0, 200.0] {
+                        for &c in &[0.0f32, 0.7, 1.0] {
+                            let f = explain_priority(a, s, k, mo, c);
+                            let imp = visual_importance(a, s, k, mo, c);
+                            assert!(((f.area * f.shape * f.motion * f.centre).clamp(0.0, 1.0) - imp).abs() < 1e-6);
+                            for v in [f.area, f.shape, f.motion, f.centre] {
+                                assert!((0.0..=1.0).contains(&v), "{f:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limiting_factor_and_non_finite() {
+        // tiny patch: area limits; huge patch at a corner moving fast: motion (0.5..) or centre limits, never area
+        assert_eq!(explain_priority(1.0, 1.0, 1.0, 0.0, 0.0).limiting, 0);
+        assert_ne!(explain_priority(1e6, 1.0, 1.0, 1000.0, 0.0).limiting, 0);
+        let z = explain_priority(f32::NAN, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!((z.area, z.shape, z.motion, z.centre), (0.0, 0.0, 0.0, 0.0));
+    }
+}
+
 /// SAGE memory residency: which tiles stay resident under `memory_budget` bytes, every tile costing `tile_bytes`. Tiles with
 /// `tile_state == 0` (no tile) are never resident; dirty tiles (state 2, unsaved edits) are always kept, even when they alone
 /// exceed the budget (the caller sees that through the returned flags); the remaining budget goes to the other tiles in order of
