@@ -3949,6 +3949,7 @@ struct State {
     present_modes: Vec<wgpu::PresentMode>,
     wire_supported: bool,
     #[allow(dead_code)]
+    has_timestamps: bool, // device was created with TIMESTAMP_QUERY (GPU stage times possible)
     multi_draw: bool, // device was created with MULTI_DRAW_INDIRECT (not used by the render loop yet)
     depth_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
@@ -4104,6 +4105,7 @@ impl State {
         let wire_supported = adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE);
         let features = pick_features(adapter.features());
         let multi_draw = features.contains(wgpu::Features::MULTI_DRAW_INDIRECT);
+        let has_timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY);
         let gpu_name = if multi_draw { format!("{gpu_name} · MDI") } else { gpu_name };
         let (device, queue) = adapter
             .request_device(
@@ -4544,6 +4546,7 @@ impl State {
             present_modes,
             wire_supported,
             multi_draw,
+            has_timestamps,
             depth_view,
             depth_tex,
             hiz,
@@ -10795,7 +10798,17 @@ mod plan_level_draws_tests {
 
 /// Optional device features the engine asks for: only those the adapter really has.
 fn pick_features(avail: wgpu::Features) -> wgpu::Features {
-    avail & (wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::MULTI_DRAW_INDIRECT)
+    avail & (wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::TIMESTAMP_QUERY)
+}
+
+/// Milliseconds between two GPU timestamp ticks of a queue whose tick length is `period_ns` nanoseconds
+/// (`Queue::get_timestamp_period`). None when `end < begin` (counter wrapped or unwritten), or the period is not finite and > 0.
+#[allow(dead_code)]
+fn ticks_to_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
+    if end < begin || !period_ns.is_finite() || period_ns <= 0.0 {
+        return None;
+    }
+    Some((end - begin) as f64 * period_ns as f64 * 1e-6)
 }
 
 #[cfg(test)]
@@ -10803,12 +10816,25 @@ mod pick_features_tests {
     use super::*;
 
     #[test]
+    fn ticks_to_ms_cases() {
+        assert_eq!(ticks_to_ms(0, 1000, 1.0), Some(0.001));
+        assert!((ticks_to_ms(10, 2_000_010, 1.0).unwrap() - 2.0).abs() < 1e-12);
+        assert!((ticks_to_ms(0, 1_000_000, 52.0).unwrap() - 52.0).abs() < 1e-9);
+        assert_eq!(ticks_to_ms(5, 5, 1.0), Some(0.0));
+        assert_eq!(ticks_to_ms(9, 5, 1.0), None);
+        for bad in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+            assert_eq!(ticks_to_ms(0, 10, bad), None);
+        }
+    }
+
+    #[test]
     fn pick_features_only_available_ones() {
         assert_eq!(pick_features(wgpu::Features::empty()), wgpu::Features::empty());
         let all = wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::TIMESTAMP_QUERY;
         let p = pick_features(all);
         assert!(p.contains(wgpu::Features::POLYGON_MODE_LINE) && p.contains(wgpu::Features::MULTI_DRAW_INDIRECT));
-        assert!(!p.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(p.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert_eq!(pick_features(wgpu::Features::TIMESTAMP_QUERY), wgpu::Features::TIMESTAMP_QUERY);
         assert_eq!(pick_features(wgpu::Features::MULTI_DRAW_INDIRECT), wgpu::Features::MULTI_DRAW_INDIRECT);
     }
 }
