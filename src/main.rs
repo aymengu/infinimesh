@@ -1945,6 +1945,52 @@ fn brush_write_cpu(cur: f32, strength: f32, f: f32, sc: f32, world_limit: f32) -
     (cur + strength * f / sc).clamp(-lim, lim)
 }
 
+/// SAGE: what a patch knows about itself. `geom_err` = approximation error in px-normalised units (see `patch_geom_error`),
+/// `disp_max` = largest stored displacement (like `dmax`), `curvature` = bending measure, `uncertainty` 0..255 (how much the
+/// numbers above may be stale or estimated), `tile_state` 0 none / 1 resident / 2 dirty / 3 stale, `age_frames` frames since the
+/// record was refreshed (saturating). Phase 1 CPU model, not wired.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PatchSelfInfo {
+    geom_err: f32,
+    disp_max: f32,
+    curvature: f32,
+    uncertainty: u8,
+    tile_state: u8,
+    age_frames: u16,
+}
+
+/// Fixed 16-byte layout: w0 = geom_err f16 | disp_max f16 << 16; w1 = curvature f16 | uncertainty << 16 | tile_state << 24;
+/// w2 = age_frames; w3 = 0 (reserved). Floats are clamped to 0..=65504 and NaN becomes 0; tile_state is masked to 2 bits.
+#[allow(dead_code)]
+fn pack_self_info(i: &PatchSelfInfo) -> [u32; 4] {
+    let h = |v: f32| -> u32 { f32_to_f16(if v.is_finite() { v.clamp(0.0, 65504.0) } else if v == f32::INFINITY { 65504.0 } else { 0.0 }) as u32 };
+    [
+        h(i.geom_err) | (h(i.disp_max) << 16),
+        h(i.curvature) | ((i.uncertainty as u32) << 16) | (((i.tile_state & 3) as u32) << 24),
+        i.age_frames as u32,
+        0,
+    ]
+}
+
+#[allow(dead_code)]
+fn unpack_self_info(w: &[u32; 4]) -> PatchSelfInfo {
+    PatchSelfInfo {
+        geom_err: f16_to_f32((w[0] & 0xffff) as u16),
+        disp_max: f16_to_f32((w[0] >> 16) as u16),
+        curvature: f16_to_f32((w[1] & 0xffff) as u16),
+        uncertainty: ((w[1] >> 16) & 0xff) as u8,
+        tile_state: ((w[1] >> 24) & 3) as u8,
+        age_frames: (w[2] & 0xffff) as u16,
+    }
+}
+
+/// Age after one more frame: saturates at u16::MAX instead of wrapping.
+#[allow(dead_code)]
+fn age_self_info(i: &mut PatchSelfInfo) {
+    i.age_frames = i.age_frames.saturating_add(1);
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7610,5 +7656,51 @@ mod brush_seam_tests {
         a.iter_mut().for_each(|v| *v = 0.0);
         stroke(&mut a, None, 0.05, 1.0e6);
         assert!(border_mismatch(&a, SA, 1, &b0, SB, 3, D, false).unwrap() > 0.01);
+    }
+}
+
+#[cfg(test)]
+mod self_info_tests {
+    use super::*;
+
+    fn info() -> PatchSelfInfo {
+        PatchSelfInfo { geom_err: 0.125, disp_max: 3.5, curvature: 0.75, uncertainty: 200, tile_state: 2, age_frames: 1234 }
+    }
+
+    #[test]
+    fn round_trip_is_exact_for_f16_representable_values() {
+        let i = info();
+        assert_eq!(unpack_self_info(&pack_self_info(&i)), i);
+    }
+
+    #[test]
+    fn round_trip_is_within_f16_precision() {
+        let i = PatchSelfInfo { geom_err: 0.1234, disp_max: 17.3, curvature: 0.0371, ..info() };
+        let o = unpack_self_info(&pack_self_info(&i));
+        for (a, b) in [(i.geom_err, o.geom_err), (i.disp_max, o.disp_max), (i.curvature, o.curvature)] {
+            assert!((a - b).abs() <= a * 1.0e-3 + 1e-6, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn age_saturates_and_reserved_word_is_zero() {
+        let mut i = PatchSelfInfo { age_frames: u16::MAX - 1, ..info() };
+        age_self_info(&mut i);
+        age_self_info(&mut i);
+        assert_eq!(i.age_frames, u16::MAX);
+        let w = pack_self_info(&i);
+        assert_eq!(w[2], u16::MAX as u32);
+        assert_eq!(w[3], 0);
+    }
+
+    #[test]
+    fn bad_floats_and_wide_state_are_sanitised() {
+        let i = PatchSelfInfo { geom_err: f32::NAN, disp_max: -4.0, curvature: f32::INFINITY, tile_state: 7, ..info() };
+        let o = unpack_self_info(&pack_self_info(&i));
+        assert_eq!(o.geom_err, 0.0);
+        assert_eq!(o.disp_max, 0.0);
+        assert_eq!(o.curvature, 65504.0);
+        assert_eq!(o.tile_state, 3);
+        assert_eq!(o.uncertainty, 200);
     }
 }
