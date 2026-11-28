@@ -2479,6 +2479,21 @@ fn measured_level_errors(p: &[Vec3; 4], n: &[Vec3; 4], reference: &dyn Fn((f32, 
         .collect()
 }
 
+/// SAGE: fitted per-level error ratio of a measured series (see `measured_level_errors`): geometric mean of `errs[l+1] / errs[l]`
+/// over the consecutive pairs where both values exceed 1e-9. 0.5 is the SAGE model's assumption, 0.25 is ideal chord error of a
+/// smooth patch. 1.0 (no improvement) if no pair qualifies. Not wired.
+#[allow(dead_code)]
+fn fit_error_decay(errs: &[f32]) -> f32 {
+    let (mut sum, mut cnt) = (0.0f64, 0u32);
+    for w in errs.windows(2) {
+        if w[0] > 1e-9 && w[1] > 1e-9 && w[0].is_finite() && w[1].is_finite() {
+            sum += (w[1] as f64 / w[0] as f64).ln();
+            cnt += 1;
+        }
+    }
+    if cnt == 0 { 1.0 } else { (sum / cnt as f64).exp() as f32 }
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8990,8 +9005,26 @@ mod sage_real_cage_tests {
 
     /// Cube-sphere quad cage, `p` x `p` quads per face. `bump` = 0 gives a unit sphere, >0 modulates the radius by direction so
     /// the quads bend very differently. Normals are the numeric gradient of |x| - r(x/|x|), so they are exact for the shape.
-    fn cage(p: usize, bump: f32) -> Mesh {
-        let r = |d: Vec3| 1.0 + bump * (5.0 * d.x).sin() * (4.0 * d.y + 1.0).cos() * (3.0 * d.z).sin();
+    pub(super) fn radius(bump: f32, d: Vec3) -> f32 {
+        1.0 + bump * (5.0 * d.x).sin() * (4.0 * d.y + 1.0).cos() * (3.0 * d.z).sin()
+    }
+
+    /// Exact surface of a `cage(_, bump)` quad: uv bilinear in the cube-face parameter of the corners, projected to the shape.
+    pub(super) fn quad_reference(bump: f32, p: &[Vec3; 4]) -> impl Fn((f32, f32)) -> Vec3 {
+        let d0 = p[0].normalize();
+        let ax = if d0.x.abs() >= d0.y.abs() && d0.x.abs() >= d0.z.abs() { 0 } else if d0.y.abs() >= d0.z.abs() { 1 } else { 2 };
+        let c = p.map(|x| {
+            let d = x.normalize();
+            d / d[ax].abs().max(1e-12)
+        });
+        move |uv: (f32, f32)| {
+            let d = c[0].lerp(c[1], uv.0).lerp(c[3].lerp(c[2], uv.0), uv.1).normalize();
+            d * radius(bump, d)
+        }
+    }
+
+    pub(super) fn cage(p: usize, bump: f32) -> Mesh {
+        let r = |d: Vec3| radius(bump, d);
         let f = |x: Vec3| x.length() - r(x.normalize_or_zero());
         let nrm_at = |x: Vec3| {
             let e = 1e-3;
@@ -9094,6 +9127,47 @@ mod measured_error_tests {
         let z = [Vec3::ZERO; 4];
         for x in measured_level_errors(&z, &z, &|_| Vec3::ZERO, 3) {
             assert!(x.is_finite());
+        }
+    }
+}
+
+#[cfg(test)]
+mod fit_decay_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    #[test]
+    fn fits_a_geometric_series() {
+        let e: Vec<f32> = (0..6).map(|l| 2.0 * 0.25f32.powi(l)).collect();
+        assert!((fit_error_decay(&e) - 0.25).abs() < 1e-4);
+        assert!((fit_error_decay(&[1.0, 0.5, 0.25]) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn empty_constant_and_zero_series_give_one() {
+        assert_eq!(fit_error_decay(&[]), 1.0);
+        assert_eq!(fit_error_decay(&[0.0, 0.0, 0.0]), 1.0);
+        assert!((fit_error_decay(&[0.3, 0.3, 0.3]) - 1.0).abs() < 1e-6);
+        assert_eq!(fit_error_decay(&[f32::NAN, 1.0]), 1.0);
+    }
+
+    #[test]
+    fn measured_decay_of_the_two_real_cages() {
+        eprintln!("cage | fitted decay levels 0..5 | fitted decay levels 0..2 | error floor at level 5 (mean)");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(12, bump);
+            let (mut d_all, mut d_low, mut floor, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+            for q in m.quads.iter().step_by(7) {
+                let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                let e = measured_level_errors(&p, &n, &quad_reference(bump, &p), 5);
+                d_all += fit_error_decay(&e);
+                d_low += fit_error_decay(&e[..3]);
+                floor += e[5];
+                cnt += 1;
+            }
+            let c = cnt as f32;
+            eprintln!("{name} | {:.3} | {:.3} | {:.5}", d_all / c, d_low / c, floor / c);
+            assert!(d_all / c > 0.0 && d_all / c <= 1.0);
         }
     }
 }
