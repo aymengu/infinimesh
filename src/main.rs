@@ -11017,6 +11017,79 @@ fn detail_frequency(tile: &[f32], res: usize) -> f32 {
     kx.max(ky) as f32
 }
 
+/// SAGE: build a `PatchSelfInfo` from a sculpted `res` x `res` displacement tile. `peak` = largest finite |texel|;
+/// `disp_max = peak * patch_scale`; `geom_err = disp_level_errors(tile, res, max_level)[0] * peak * patch_scale` (what the coarsest
+/// lattice misses, in world displacement units); `curvature` = largest |second difference| along rows and columns in uv units
+/// (`d2 * (res-1)^2`) times `patch_scale`. `tile_state` = 2 (dirty, freshly measured), `uncertainty` 0, `age_frames` 0.
+/// Flat, non-finite-only or badly sized tiles and non-finite or negative `patch_scale` give all-zero measurements.
+#[allow(dead_code)]
+fn tile_descriptor(tile: &[f32], res: usize, max_level: u32, patch_scale: f32) -> PatchSelfInfo {
+    let mut info = PatchSelfInfo { geom_err: 0.0, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 2, age_frames: 0 };
+    if res < 2 || tile.len() != res * res || !patch_scale.is_finite() || patch_scale <= 0.0 {
+        return info;
+    }
+    let t: Vec<f32> = tile.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect();
+    let peak = t.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak <= 0.0 {
+        return info;
+    }
+    info.disp_max = peak * patch_scale;
+    info.geom_err = disp_level_errors(&t, res, max_level)[0] * peak * patch_scale;
+    let mut d2 = 0.0f32;
+    for a in 0..res {
+        for b in 1..res.saturating_sub(1) {
+            d2 = d2.max((t[a * res + b - 1] - 2.0 * t[a * res + b] + t[a * res + b + 1]).abs());
+            d2 = d2.max((t[(b - 1) * res + a] - 2.0 * t[b * res + a] + t[(b + 1) * res + a]).abs());
+        }
+    }
+    info.curvature = d2 * ((res - 1) * (res - 1)) as f32 * patch_scale;
+    info
+}
+
+#[cfg(test)]
+mod tile_descriptor_tests {
+    use super::*;
+
+    fn sine(res: usize, k: f32, amp: f32) -> Vec<f32> {
+        (0..res * res).map(|i| amp * (std::f32::consts::PI * k * (i % res) as f32 / (res - 1) as f32).sin()).collect()
+    }
+
+    #[test]
+    fn grows_with_frequency_at_fixed_amplitude() {
+        let d: Vec<PatchSelfInfo> = [1.0f32, 2.0, 3.0].iter().map(|&k| tile_descriptor(&sine(33, k, 0.2), 33, 5, 1.0)).collect();
+        assert!(d.windows(2).all(|w| w[0].curvature < w[1].curvature), "curvature {d:?}");
+        assert!(d[0].geom_err > 0.0);
+        assert!(d.iter().all(|x| (x.disp_max - 0.2).abs() < 1e-3 && x.tile_state == 2 && x.uncertainty == 0 && x.age_frames == 0));
+        let (lo, hi) = (tile_descriptor(&sine(33, 3.0, 0.2), 33, 5, 1.0), tile_descriptor(&sine(33, 9.0, 0.2), 33, 5, 1.0));
+        assert!(lo.curvature < hi.curvature);
+    }
+
+    #[test]
+    fn scales_with_patch_scale_and_zero_for_flat_or_bad() {
+        let a = tile_descriptor(&sine(33, 2.0, 0.2), 33, 5, 1.0);
+        let b = tile_descriptor(&sine(33, 2.0, 0.2), 33, 5, 3.0);
+        for (x, y) in [(a.geom_err, b.geom_err), (a.disp_max, b.disp_max), (a.curvature, b.curvature)] {
+            assert!((y - 3.0 * x).abs() <= 1e-4 * y.abs().max(1.0), "{x} {y}");
+        }
+        for t in [tile_descriptor(&vec![0.0; 33 * 33], 33, 5, 1.0), tile_descriptor(&vec![f32::NAN; 33 * 33], 33, 5, 1.0), tile_descriptor(&[0.0; 3], 33, 5, 1.0), tile_descriptor(&sine(33, 2.0, 0.2), 33, 5, 0.0), tile_descriptor(&sine(33, 2.0, 0.2), 33, 5, f32::NAN)] {
+            assert_eq!((t.geom_err, t.disp_max, t.curvature), (0.0, 0.0, 0.0));
+            assert_eq!(t.tile_state, 2);
+        }
+        let c = tile_descriptor(&vec![0.7; 33 * 33], 33, 5, 1.0);
+        assert!(c.curvature == 0.0 && c.geom_err < 1e-6 && (c.disp_max - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn roundtrips_through_pack_within_f16() {
+        let i = tile_descriptor(&sine(33, 3.0, 0.2), 33, 5, 1.5);
+        let u = unpack_self_info(&pack_self_info(&i));
+        for (x, y) in [(i.geom_err, u.geom_err), (i.disp_max, u.disp_max), (i.curvature, u.curvature)] {
+            assert!((x - y).abs() <= 1e-3 * x.abs().max(1.0), "{x} vs {y}");
+        }
+        assert_eq!((u.tile_state, u.uncertainty, u.age_frames), (2, 0, 0));
+    }
+}
+
 #[cfg(test)]
 mod detail_frequency_tests {
     use super::*;
