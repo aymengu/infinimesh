@@ -37,7 +37,7 @@ pieces of which patch are worth drawing and generates their vertices procedurall
 - y = `e0 | e1<<4 | e2<<8 | e3<<12 | d<<16 | (txh&31)<<22 | (tyh&31)<<27`  (e* = per-edge level, d = quadtree depth)
 - z = txl, w = tyl  (tile x/y = 64-bit integers split low/high; f32 reconstruction is exact only up to depth 24 = `SHADER_MAX_LEVEL`)
 `args`: 5 u32 per level (indirect draw args, instance count at +1), `STAT=50..52` counters, `ARGS_U32=56`.
-Bind groups: cull = `u, verts, quads, pbs, dmax, lists(rw), args(rw), hiz, cbs`; render = `u, verts, quads, disp, lists, ptable` + group1 level uniform;
+Bind groups: cull = `u, verts, quads, pbs, dmax, lists(rw), args(rw), hiz, cbs, ..., caps (binding 15, per-patch level cap, 0xFFFFFFFF = none, `plmax(pid)=min(lmax,caps[pid])`, src/caps.rs)`; render = `u, verts, quads, disp, lists, ptable` + group1 level uniform;
 brush = its own `B` uniform + `verts, quads, disp(rw), dmax(rw), plist, alpha, ptable`.
 
 ## Crack-free LOD
