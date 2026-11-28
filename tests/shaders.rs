@@ -110,3 +110,11 @@ fn recull_reuses_patch_r_hiz_test_and_list_packing() {
     assert_eq!(src.matches("pack_list(pid, e0, e1, e2, e3, d, txl, tyl, txh, tyh)").count(), 3, "dfs phase 1, dfs phase 2 and emit_tile");
     assert!(src.contains("@group(0) @binding(13) var<storage, read_write> lists2") && src.contains("@group(0) @binding(14) var<storage, read_write> args2"));
 }
+
+#[test]
+fn multi_instance_vertex_entry_exists_and_shares_the_core() {
+    let src = include_str!("../src/shader.wgsl");
+    assert!(src.contains("fn vs_mi("), "vs_mi entry missing");
+    assert_eq!(src.matches("return vs_core(vi").count(), 2, "vs and vs_mi must both call vs_core");
+    assert!(src.matches("lists[").count() == 1, "the lists decode must live only in vs_core");
+}

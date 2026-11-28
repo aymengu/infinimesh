@@ -121,9 +121,21 @@ fn tang(pid: u32, tile: u32, sc: f32, a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
 }
 
 
+// Default path: level from the per-level uniform (dynamic offset), slot = instance index.
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-  let l = lv.level;
+  return vs_core(vi, lv.level, ii);
+}
+
+// Multi-draw path (not wired up yet): one draw covers all levels, instance_index = level * list_capacity + slot
+// (first_instance = level * cap in the indirect args). Level uniform `lv.a` (display flag) is still read.
+@vertex
+fn vs_mi(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
+  let cap = u32(u.cfg3.x);
+  return vs_core(vi, ii / cap, ii % cap);
+}
+
+fn vs_core(vi: u32, l: u32, ii: u32) -> VOut {
   let r = 1u << l;
   let pc = u32(u.cfg0.w);
   let inst = lists[l * u32(u.cfg3.x) + ii];
