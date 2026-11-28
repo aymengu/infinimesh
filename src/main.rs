@@ -1885,6 +1885,29 @@ fn neighbour_index(i: u32, d: u32, reversed: bool) -> Option<u32> {
     Some(if reversed { d - i } else { i })
 }
 
+/// Largest world-space difference |a * scale_a - b * scale_b| between the texels of tile A's edge `edge_a` and tile B's edge
+/// `edge_b` (both (d+1)^2 tiles). `reversed` = the shared edge runs in opposite directions in the two patches. 0 means the two
+/// patches displace the shared edge identically (what `disp_tile` needs for a crack-free sculpt). None for bad sizes or edges
+/// or non-finite values. Pure metric, not wired.
+#[allow(dead_code)]
+fn border_mismatch(a: &[f32], scale_a: f32, edge_a: u32, b: &[f32], scale_b: f32, edge_b: u32, d: u32, reversed: bool) -> Option<f32> {
+    let s = d as usize + 1;
+    if d < 1 || a.len() != s * s || b.len() != s * s {
+        return None;
+    }
+    let mut worst = 0.0f32;
+    for i in 0..=d {
+        let (xa, ya) = edge_texel(d, edge_a, i)?;
+        let (xb, yb) = edge_texel(d, edge_b, neighbour_index(i, d, reversed)?)?;
+        let diff = (a[ya as usize * s + xa as usize] * scale_a - b[yb as usize * s + xb as usize] * scale_b).abs();
+        if !diff.is_finite() {
+            return None;
+        }
+        worst = worst.max(diff);
+    }
+    Some(worst)
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7375,5 +7398,60 @@ mod edge_texel_tests {
         assert_eq!(edge_texel(8, 4, 0), None);
         assert_eq!(edge_texel(8, 0, 9), None);
         assert_eq!(neighbour_index(9, 8, false), None);
+    }
+}
+
+#[cfg(test)]
+mod border_mismatch_tests {
+    use super::*;
+
+    const D: u32 = 4;
+
+    fn ramp(k: f32) -> Vec<f32> {
+        (0..25).map(|i| i as f32 * k).collect()
+    }
+
+    /// Patch A edge 1 (x = D) and patch B edge 3 (x = 0) hold the same world values when B is stored with a scale 2x smaller.
+    fn pair() -> (Vec<f32>, Vec<f32>) {
+        let a = ramp(0.01);
+        let mut b = vec![0.0f32; 25];
+        for i in 0..=D {
+            b[(i * 5) as usize] = a[(i * 5 + D) as usize] * 3.0 / 1.5;
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn scale_compensated_tiles_have_zero_mismatch() {
+        let (a, b) = pair();
+        assert_eq!(border_mismatch(&a, 3.0, 1, &b, 1.5, 3, D, false), Some(0.0));
+    }
+
+    #[test]
+    fn one_perturbed_texel_gives_exactly_that_error() {
+        let (a, mut b) = pair();
+        b[10] += 0.02;
+        let m = border_mismatch(&a, 3.0, 1, &b, 1.5, 3, D, false).unwrap();
+        assert!((m - 0.03).abs() < 1e-6, "{m}");
+    }
+
+    #[test]
+    fn orientation_matters() {
+        let (a, b) = pair();
+        let m = border_mismatch(&a, 3.0, 1, &b, 1.5, 3, D, true).unwrap();
+        assert!(m > 0.01, "{m}");
+        let mut b2 = b.clone();
+        for i in 0..=D {
+            b2[(i * 5) as usize] = b[((D - i) * 5) as usize];
+        }
+        assert_eq!(border_mismatch(&a, 3.0, 1, &b2, 1.5, 3, D, true), Some(0.0));
+    }
+
+    #[test]
+    fn bad_input_is_none() {
+        let (a, b) = pair();
+        assert_eq!(border_mismatch(&a, 3.0, 4, &b, 1.5, 3, D, false), None);
+        assert_eq!(border_mismatch(&a[..10], 3.0, 1, &b, 1.5, 3, D, false), None);
+        assert_eq!(border_mismatch(&a, f32::NAN, 1, &b, 1.5, 3, D, false), None);
     }
 }
