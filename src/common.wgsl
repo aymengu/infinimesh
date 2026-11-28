@@ -32,7 +32,8 @@ fn patch_s(pid: u32) -> f32 {
 }
 
 
-fn eval_pos(pid: u32, uv: vec2<f32>) -> vec3<f32> {
+// bl = blend towards the corner tangent-plane projections (0.75 = default, Uniforms.cfg4.x, see blend_for in main.rs)
+fn eval_pos_b(pid: u32, uv: vec2<f32>, bl: f32) -> vec3<f32> {
   let i0 = quads[pid * 4u];
   let i1 = quads[pid * 4u + 1u];
   let i2 = quads[pid * 4u + 2u];
@@ -55,7 +56,12 @@ fn eval_pos(pid: u32, uv: vec2<f32>) -> vec3<f32> {
   let q2 = p - dot(p - p2, n2) * n2;
   let q3 = p - dot(p - p3, n3) * n3;
   let ph = w0 * q0 + w1 * q1 + w2 * q2 + w3 * q3;
-  return mix(p, ph, 0.75);
+  return mix(p, ph, bl);
+}
+
+// brush.wgsl has no U binding: it keeps the default blend
+fn eval_pos(pid: u32, uv: vec2<f32>) -> vec3<f32> {
+  return eval_pos_b(pid, uv, 0.75);
 }
 
 fn eval_nrm(pid: u32, uv: vec2<f32>) -> vec3<f32> {

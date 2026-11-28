@@ -1,4 +1,8 @@
 @group(0) @binding(0) var<uniform> u: U;
+
+fn eval_pos_u(pid: u32, uv: vec2<f32>) -> vec3<f32> {
+  return eval_pos_b(pid, uv, u.cfg4.x);
+}
 @group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> quads: array<u32>;
 @group(0) @binding(3) var<storage, read> disp: array<u32>;
@@ -85,7 +89,7 @@ fn heat(t: f32) -> vec3<f32> {
 }
 
 fn surf(pid: u32, uv: vec2<f32>) -> vec3<f32> {
-  let pos = eval_pos(pid, uv);
+  let pos = eval_pos_u(pid, uv);
   let n = eval_nrm(pid, uv);
   var dd = disp_at(pid, uv);
   if (u.cfg1.x > 0.5) {
@@ -105,8 +109,8 @@ fn unit_safe(v: vec3<f32>) -> vec3<f32> {
 
 
 fn tang(pid: u32, tile: u32, sc: f32, a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
-  let pa = eval_pos(pid, a);
-  let pb = eval_pos(pid, b);
+  let pa = eval_pos_u(pid, a);
+  let pb = eval_pos_u(pid, b);
   var da = 0.0;
   var db = 0.0;
   if (tile != 0xFFFFFFFFu) {
@@ -173,7 +177,7 @@ fn vs_core(vi: u32, l: u32, ii: u32) -> VOut {
 
   let uvt = vec2<f32>(f32(gi), f32(gj)) / f32(r);
   let uv = vec2<f32>(ntx, nty) / kk + uvt / kk;
-  let pos = eval_pos(pid, uv);
+  let pos = eval_pos_u(pid, uv);
   let n = eval_nrm(pid, uv);
   var dd = 0.0;
   if (tile != 0xFFFFFFFFu) {
