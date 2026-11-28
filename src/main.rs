@@ -1623,6 +1623,11 @@ fn smooth_taps(tx: u32, ty: u32, d: u32) -> Vec<(u32, u32)> {
     }
 }
 
+/// Re-centre the mesh on the camera target once zoomed in and the target is far from the origin relative to the view distance.
+fn should_rebase(target_len: f32, dist: f64) -> bool {
+    dist < 0.5 && (target_len as f64) > dist * 8.0
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -3798,7 +3803,7 @@ impl State {
         }
         let fps = 1.0 / self.ema.max(1e-6);
 
-        if !self.deform_active && self.cam.dist < 0.5 && (self.cam.target.length() as f64) > self.cam.dist * 8.0 {
+        if !self.deform_active && should_rebase(self.cam.target.length(), self.cam.dist) {
             let sh = self.cam.target;
             self.rebase(sh);
         }
@@ -5025,5 +5030,44 @@ mod brush_border_tests {
     fn brush_shader_keeps_the_border_rule() {
         let b = include_str!("brush.wgsl");
         assert!(b.contains("on_x && on_y") && b.contains("else if (on_y)") && b.contains("else if (on_x)"));
+    }
+}
+
+#[cfg(test)]
+mod rebase_policy_tests {
+    use super::*;
+
+    #[test]
+    fn never_when_zoomed_out() {
+        assert!(!should_rebase(100.0, 0.5));
+        assert!(!should_rebase(100.0, 3.0));
+    }
+
+    #[test]
+    fn never_at_origin() {
+        assert!(!should_rebase(0.0, 1e-9));
+    }
+
+    #[test]
+    fn rebases_when_target_far_relative_to_dist() {
+        assert!(should_rebase(1.0, 0.1));
+        assert!(should_rebase(1e-6, 1e-9));
+        assert!(!should_rebase(0.7, 0.1));
+    }
+
+    #[test]
+    fn monotone_in_dist() {
+        // For a fixed target, once rebasing triggers at some distance it keeps triggering when closer.
+        let mut triggered = false;
+        for i in 0..60 {
+            let dist = 0.49 * 0.5f64.powi(i);
+            let r = should_rebase(1.0, dist);
+            if triggered {
+                assert!(r, "dist {dist}");
+            }
+            triggered |= r;
+        }
+        assert!(triggered);
+        assert!(should_rebase(1.0, 1e-20));
     }
 }
