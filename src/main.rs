@@ -1,4 +1,4 @@
-// mega-poly v2: GPU-driven procedural subdivision viewport (wgpu + winit)
+// infinimesh v2: GPU-driven procedural subdivision viewport (wgpu + winit)
 //
 // Every mesh is a set of quad patches (imported OBJ polygons are split into quads).
 // Patches are tessellated in the vertex shader (Phong tessellation + per-patch displacement grid).
@@ -2803,8 +2803,8 @@ impl State {
         let per_patch_bytes = vpp as u64 * 24 + (g * g) as u64 * 24;
         let ppp = ((1_500_000_000u64 / per_patch_bytes).max(1) as usize).min(pc);
         let parts = (pc + ppp - 1) / ppp;
-        let title_idle = "mega-poly  |  GPU-driven subdivision viewport";
-        self.window.set_title(&format!("mega-poly  |  EXPORTING {} QUADS ...", total_nq));
+        let title_idle = "infinimesh  |  GPU-driven subdivision viewport";
+        self.window.set_title(&format!("infinimesh  |  EXPORTING {} QUADS ...", total_nq));
 
         let d = self.mesh.disp_res as usize;
         let s = d + 1;
@@ -2853,7 +2853,7 @@ impl State {
             let ni = nq * 6;
             let bin_len = nv as u64 * 24 + ni as u64 * 4;
             self.window.set_title(&format!(
-                "mega-poly  |  EXPORTING PART {}/{} ({} QUADS TOTAL) ...",
+                "infinimesh  |  EXPORTING PART {}/{} ({} QUADS TOTAL) ...",
                 part + 1,
                 parts,
                 total_nq
@@ -2905,7 +2905,7 @@ impl State {
             let pb2 = pb * 2;
             let idx_len = ni * 4;
             let json = format!(
-                r#"{{"asset":{{"version":"2.0","generator":"mega-poly"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"mode":4}}]}}],"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb},"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb2},"byteLength":{idx_len},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3","min":[{mnx},{mny},{mnz}],"max":[{mxx},{mxy},{mxz}]}},{{"bufferView":1,"componentType":5126,"count":{nv},"type":"VEC3"}},{{"bufferView":2,"componentType":5125,"count":{ni},"type":"SCALAR"}}]}}"#
+                r#"{{"asset":{{"version":"2.0","generator":"infinimesh"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"mode":4}}]}}],"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb},"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb2},"byteLength":{idx_len},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3","min":[{mnx},{mny},{mnz}],"max":[{mxx},{mxy},{mxz}]}},{{"bufferView":1,"componentType":5126,"count":{nv},"type":"VEC3"}},{{"bufferView":2,"componentType":5125,"count":{ni},"type":"SCALAR"}}]}}"#
             );
             let mut jb = json.into_bytes();
             while jb.len() % 4 != 0 {
@@ -2987,8 +2987,8 @@ impl State {
         let per_patch_bytes = 1u64;
         let ppp = ((1_500_000_000u64 / per_patch_bytes).max(1) as usize).min(pc);
         let parts = (pc + ppp - 1) / ppp;
-        let title_idle = "mega-poly  |  GPU-driven subdivision viewport";
-        self.window.set_title(&format!("mega-poly  |  EXPORTING FBX {} QUADS ...", total_nq));
+        let title_idle = "infinimesh  |  GPU-driven subdivision viewport";
+        self.window.set_title(&format!("infinimesh  |  EXPORTING FBX {} QUADS ...", total_nq));
 
         let d = self.mesh.disp_res as usize;
         let s = d + 1;
@@ -3037,7 +3037,7 @@ impl State {
             let nvu = nv as u64;
             let nqu = nq as u64;
             self.window.set_title(&format!(
-                "mega-poly  |  EXPORTING FBX PART {}/{} ({} QUADS TOTAL) ...",
+                "infinimesh  |  EXPORTING FBX PART {}/{} ({} QUADS TOTAL) ...",
                 part + 1,
                 parts,
                 total_nq
@@ -3129,7 +3129,7 @@ impl State {
                 vec![
                     FNode::new("FBXHeaderVersion", vec![FP::I(1003)], vec![]),
                     FNode::new("FBXVersion", vec![FP::I(7500)], vec![]),
-                    FNode::new("Creator", vec![FP::S("mega-poly".to_string())], vec![]),
+                    FNode::new("Creator", vec![FP::S("infinimesh".to_string())], vec![]),
                 ],
             );
             let defs = FNode::new(
@@ -4444,8 +4444,8 @@ impl State {
             ui.fill(0.0, 0.0, ui_w, menu_h, panel, 1.0);
             ui.fill(0.0, menu_h - 1.0, ui_w, 1.0, brd, 1.0);
             ui.fill(12.0, 11.0, 10.0, 10.0, accent, 1.0);
-            ui.textc(30.0, 16.0, 12.0, "MEGA-POLY", txt);
-            let mut mx = 30.0 + ui.tw("MEGA-POLY", 12.0) + 16.0;
+            ui.textc(30.0, 16.0, 12.0, "INFINIMESH", txt);
+            let mut mx = 30.0 + ui.tw("INFINIMESH", 12.0) + 16.0;
             for name in ["File", "Edit", "Sculpt", "View", "Export", "Help"] {
                 ui.textc(mx + 12.0, 16.0, 12.0, name, txt);
                 mx += ui.tw(name, 12.0) + 24.0;
@@ -4685,7 +4685,7 @@ impl ApplicationHandler for App {
             let win = Arc::new(
                 el.create_window(
                     Window::default_attributes()
-                        .with_title("mega-poly  |  GPU-driven subdivision viewport")
+                        .with_title("infinimesh  |  GPU-driven subdivision viewport")
                         .with_inner_size(LogicalSize::new(1600.0, 900.0)),
                 )
                 .unwrap(),
@@ -5199,5 +5199,21 @@ mod max_tiles_tests {
         assert_eq!(max_tiles_for(1 << 30, tile_bytes(256), 100), 100);
         assert_eq!(max_tiles_for(0, tile_bytes(256), 100), 1);
         assert_eq!(max_tiles_for(1 << 30, tile_bytes(256), 0), 1);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn no_old_product_name_in_source() {
+        let src = include_str!("main.rs");
+        let end = src.find(concat!("mod name", "_tests")).unwrap();
+        let old = ["mega", "poly"].join("-");
+        for (i, line) in src[..end].lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            assert!(!line.to_lowercase().contains(&old), "line {}: old product name", i + 1);
+        }
     }
 }
