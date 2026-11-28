@@ -255,6 +255,62 @@ pub fn run_bench_full(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
     bench_report_csv(&all)
 }
 
+/// Deterministic built-in bench cages as OBJ text: `cube` (8 vertices, 6 quads), `sphere` (cube faces split 8x8 and projected to the
+/// unit sphere, 384 quads) and `bumpy` (the sphere with radius `1 + 0.08 sin(5x) sin(5y) sin(5z)` evaluated at the unit-sphere
+/// direction, so radii stay in [0.92, 1.08]). Faces share vertices (integer grid keys), winding is outward. No RNG: two calls
+/// give the same text. Unknown name: None. Lets the bench run on curved and detailed cages without an input file.
+pub fn bench_builtin_obj(name: &str) -> Option<String> {
+    let (n, shape): (i32, u8) = match name {
+        "cube" => (1, 0),
+        "sphere" => (8, 1),
+        "bumpy" => (8, 2),
+        _ => return None,
+    };
+    let mut ids: std::collections::HashMap<(i32, i32, i32), usize> = std::collections::HashMap::new();
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut quads: Vec<[usize; 4]> = Vec::new();
+    for axis in 0..3usize {
+        for sign in [-1i32, 1] {
+            let mut vid = |u: i32, v: i32| -> usize {
+                // integer cube-surface point: coordinate along `axis` is +-n, the other two are 2*i - n
+                let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut c = [0i32; 3];
+                c[axis] = sign * n;
+                c[a] = 2 * u - n;
+                c[b] = 2 * v - n;
+                let key = (c[0], c[1], c[2]);
+                *ids.entry(key).or_insert_with(|| {
+                    let p = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / n as f32;
+                    let p = if shape == 0 { p } else { p.normalize() };
+                    let p = if shape == 2 { p * (1.0 + 0.08 * (5.0 * p.x).sin() * (5.0 * p.y).sin() * (5.0 * p.z).sin()) } else { p };
+                    verts.push(p);
+                    verts.len() - 1
+                })
+            };
+            for i in 0..n {
+                for j in 0..n {
+                    quads.push([vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)]);
+                }
+            }
+        }
+    }
+    for q in quads.iter_mut() {
+        let p = q.map(|i| verts[i]);
+        let c = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+        if (p[1] - p[0]).cross(p[3] - p[0]).dot(c) < 0.0 {
+            q.swap(1, 3);
+        }
+    }
+    let mut out = String::new();
+    for v in &verts {
+        out.push_str(&format!("v {:.6} {:.6} {:.6}\n", v.x, v.y, v.z));
+    }
+    for q in &quads {
+        out.push_str(&format!("f {} {} {} {}\n", q[0] + 1, q[1] + 1, q[2] + 1, q[3] + 1));
+    }
+    Some(out)
+}
+
 /// Column header of `bench_report_csv`.
 pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms,pop_vis,err_px_mean,err_px_max";
 
@@ -563,5 +619,42 @@ mod tests {
         assert_eq!(base, strip(run_bench_full(&m, 4, BENCH_BUDGET_PER_QUAD, BENCH_RADIUS, 1)));
         assert_eq!(base, strip(run_bench_full(&m, 4, BENCH_BUDGET_PER_QUAD, BENCH_RADIUS, 0)));
         assert_eq!(base.len(), run_bench_full(&m, 4, BENCH_BUDGET_PER_QUAD, BENCH_RADIUS, 8).lines().count());
+    }
+
+    #[test]
+    fn builtin_models_are_deterministic_and_well_formed() {
+        let parse = |t: &str| -> (Vec<Vec3>, Vec<Vec<usize>>) {
+            let mut v = Vec::new();
+            let mut f = Vec::new();
+            for l in t.lines() {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                if w[0] == "v" {
+                    v.push(Vec3::new(w[1].parse().unwrap(), w[2].parse().unwrap(), w[3].parse().unwrap()));
+                } else {
+                    f.push(w[1..].iter().map(|x| x.parse::<usize>().unwrap() - 1).collect());
+                }
+            }
+            (v, f)
+        };
+        let (cv, cf) = parse(&bench_builtin_obj("cube").unwrap());
+        assert_eq!((cv.len(), cf.len()), (8, 6));
+        let (sv, sf) = parse(&bench_builtin_obj("sphere").unwrap());
+        assert_eq!(sf.len(), 6 * 64);
+        assert_eq!(sv.len(), 6 * 64 + 2); // closed quad mesh of genus 0: V = F + 2
+        assert!(sv.iter().all(|p| (p.length() - 1.0).abs() < 1e-5));
+        let (bv, bf) = parse(&bench_builtin_obj("bumpy").unwrap());
+        assert_eq!(bf.len(), 384);
+        assert!(bv.iter().all(|p| (0.92 - 1e-4..=1.08 + 1e-4).contains(&p.length())));
+        assert!(bv.iter().any(|p| (p.length() - 1.0).abs() > 0.01));
+        // outward winding on every face of every model
+        for (v, f) in [(&cv, &cf), (&sv, &sf), (&bv, &bf)] {
+            for q in f.iter() {
+                let (p0, p1, p3) = (v[q[0]], v[q[1]], v[q[3]]);
+                let c = (v[q[0]] + v[q[1]] + v[q[2]] + v[q[3]]) * 0.25;
+                assert!((p1 - p0).cross(p3 - p0).dot(c) > 0.0);
+            }
+        }
+        assert_eq!(bench_builtin_obj("bumpy"), bench_builtin_obj("bumpy"));
+        assert_eq!(bench_builtin_obj("teapot"), None);
     }
 }
