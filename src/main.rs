@@ -1807,6 +1807,33 @@ mod pass_times_tests {
     }
 }
 
+/// HUD text for the per-pass CPU encode EMAs, e.g. `enc us hiz 12 cull 85 draw 310 brush 0` (rounded microseconds; non-finite or negative shown as 0).
+fn encode_hud_line(t: &PassTimes) -> String {
+    let r = |id: PassId| {
+        let v = t.ema_us[id as usize];
+        if v.is_finite() && v > 0.0 { v.round() as u64 } else { 0 }
+    };
+    format!("enc us hiz {} cull {} draw {} brush {}", r(PassId::Hiz), r(PassId::Cull), r(PassId::Render), r(PassId::Brush))
+}
+
+#[cfg(test)]
+mod encode_hud_line_tests {
+    use super::*;
+
+    #[test]
+    fn encode_hud_line_exact_and_sanitised() {
+        let mut t = PassTimes::default();
+        assert_eq!(encode_hud_line(&t), "enc us hiz 0 cull 0 draw 0 brush 0");
+        t.record(PassId::Hiz, 12.4);
+        t.record(PassId::Cull, 84.6);
+        t.record(PassId::Render, 310.0);
+        assert_eq!(encode_hud_line(&t), "enc us hiz 12 cull 85 draw 310 brush 0");
+        t.ema_us[3] = f64::NAN;
+        t.ema_us[0] = f64::INFINITY;
+        assert_eq!(encode_hud_line(&t), "enc us hiz 0 cull 85 draw 310 brush 0");
+    }
+}
+
 /// `Uniforms::cfg4` for the blend toggle: x = `blend_for(low)`, the rest reserved (0).
 #[allow(dead_code)]
 fn cfg4_for(low: bool) -> [f32; 4] {
@@ -6251,7 +6278,7 @@ impl State {
             let hw = vw_l.min(280.0);
             let x0 = vx_l;
             let y0 = vy_l;
-            let hud_h = 243.0f32;
+            let hud_h = 261.0f32;
             ui.fill(x0, y0, hw, hud_h, 0x141517, 0.94);
             ui.fill(x0 + hw - 1.0, y0, 1.0, hud_h, brd, 1.0);
             ui.fill(x0, y0 + hud_h - 1.0, hw, 1.0, brd, 1.0);
@@ -6285,6 +6312,7 @@ impl State {
                 ui.textr(pr, y + 7.0, 11.0, v, txt);
                 y += 14.0 + 6.0;
             }
+            ui.textc(px, y + 7.0, 10.0, &encode_hud_line(&self.pass_times), dim);
         }
 
         // view mode switcher
