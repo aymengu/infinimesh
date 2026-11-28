@@ -10738,3 +10738,144 @@ mod quad_edge_table_tests {
         assert_eq!(cnt.iter().filter(|&&c| c == 1).count(), 6);
     }
 }
+
+/// One Catmull-Clark step with the same formulas as the loop body of `refine_mesh_to`, but on the sorted edge table of
+/// `quad_edge_table`: vertex layout [old verts | face points | edge points in sorted edge order], so the result does not
+/// depend on HashMap iteration order. Edges with exactly 2 incident quad sides are interior; all others use the boundary rule.
+#[allow(dead_code)]
+fn refine_once_det(m: &Mesh) -> Mesh {
+    let (nv, nq) = (m.pos.len(), m.quads.len());
+    let (edges, side, count) = quad_edge_table(&m.quads);
+    let fpts: Vec<Vec3> = m.quads.iter().map(|q| (m.pos[q[0] as usize] + m.pos[q[1] as usize] + m.pos[q[2] as usize] + m.pos[q[3] as usize]) * 0.25).collect();
+    let mut efaces = vec![[0usize; 2]; edges.len()];
+    let mut efill = vec![0u8; edges.len()];
+    let mut fsum = vec![Vec3::ZERO; nv];
+    let mut cnt = vec![0u32; nv];
+    for (fi, q) in m.quads.iter().enumerate() {
+        for k in 0..4 {
+            let e = side[fi][k] as usize;
+            if efill[e] < 2 {
+                efaces[e][efill[e] as usize] = fi;
+                if efill[e] == 0 {
+                    efaces[e][1] = fi;
+                }
+            }
+            efill[e] = efill[e].saturating_add(1);
+            fsum[q[k] as usize] += fpts[fi];
+            cnt[q[k] as usize] += 1;
+        }
+    }
+    let mut rsum = vec![Vec3::ZERO; nv];
+    let mut bsum = vec![Vec3::ZERO; nv];
+    let mut bcnt = vec![0u32; nv];
+    let mut epos: Vec<Vec3> = Vec::with_capacity(edges.len());
+    for (ei, &(a, b)) in edges.iter().enumerate() {
+        let (pa, pb) = (m.pos[a as usize], m.pos[b as usize]);
+        let mid = (pa + pb) * 0.5;
+        rsum[a as usize] += mid;
+        rsum[b as usize] += mid;
+        if count[ei] == 2 {
+            epos.push((pa + pb + fpts[efaces[ei][0]] + fpts[efaces[ei][1]]) * 0.25);
+        } else {
+            bsum[a as usize] += pb;
+            bsum[b as usize] += pa;
+            bcnt[a as usize] += 1;
+            bcnt[b as usize] += 1;
+            epos.push(mid);
+        }
+    }
+    let mut np: Vec<Vec3> = Vec::with_capacity(nv + nq + epos.len());
+    for v in 0..nv {
+        let p = m.pos[v];
+        let n = cnt[v] as f32;
+        np.push(if bcnt[v] > 0 {
+            if bcnt[v] == 2 { p * 0.75 + bsum[v] * 0.125 } else { p }
+        } else if n > 0.0 {
+            (fsum[v] / n + rsum[v] / n * 2.0 + p * (n - 3.0)) / n
+        } else {
+            p
+        });
+    }
+    np.extend_from_slice(&fpts);
+    np.extend_from_slice(&epos);
+    let mut quads: Vec<[u32; 4]> = Vec::with_capacity(nq * 4);
+    for (fi, q) in m.quads.iter().enumerate() {
+        let f = (nv + fi) as u32;
+        let e = |k: usize| (nv + nq) as u32 + side[fi][k];
+        quads.push([q[0], e(0), f, e(3)]);
+        quads.push([q[1], e(1), f, e(0)]);
+        quads.push([q[2], e(2), f, e(1)]);
+        quads.push([q[3], e(3), f, e(2)]);
+    }
+    let mut nn = vec![Vec3::ZERO; np.len()];
+    for q in &quads {
+        let fnrm = (np[q[2] as usize] - np[q[0] as usize]).cross(np[q[3] as usize] - np[q[1] as usize]);
+        for &i in q {
+            nn[i as usize] += fnrm;
+        }
+    }
+    for n in nn.iter_mut() {
+        let z = n.normalize_or_zero();
+        *n = if z == Vec3::ZERO { Vec3::Y } else { z };
+    }
+    Mesh { pos: np, nrm: nn, quads }
+}
+
+#[cfg(test)]
+mod refine_once_det_tests {
+    use super::*;
+
+    fn cube(bump: bool) -> Mesh {
+        let mut pos: Vec<Vec3> = (0..8).map(|i| Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 })).collect();
+        if bump {
+            for (i, p) in pos.iter_mut().enumerate() {
+                *p += Vec3::new((i as f32 * 1.7).sin(), (i as f32 * 2.3).cos(), (i as f32 * 0.9).sin()) * 0.15;
+            }
+        }
+        let nrm = pos.iter().map(|p| p.normalize()).collect();
+        let quads = vec![[0, 1, 3, 2], [4, 6, 7, 5], [0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6]];
+        Mesh { pos, nrm, quads }
+    }
+
+    fn keyed(m: &Mesh) -> Vec<([i64; 3], [Vec3; 4], [Vec3; 4])> {
+        let mut v: Vec<_> = m
+            .quads
+            .iter()
+            .map(|q| {
+                let p = [m.pos[q[0] as usize], m.pos[q[1] as usize], m.pos[q[2] as usize], m.pos[q[3] as usize]];
+                let n = [m.nrm[q[0] as usize], m.nrm[q[1] as usize], m.nrm[q[2] as usize], m.nrm[q[3] as usize]];
+                let c = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+                ([(c.x * 1000.0).round() as i64, (c.y * 1000.0).round() as i64, (c.z * 1000.0).round() as i64], p, n)
+            })
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    #[test]
+    fn refine_once_det_matches_reference_step() {
+        for bump in [false, true] {
+            let m = cube(bump);
+            let det = refine_once_det(&m);
+            let refm = refine_mesh_to(cube(bump), 7); // exactly one step: 6 -> 24 quads
+            assert_eq!((det.quads.len(), det.pos.len()), (refm.quads.len(), refm.pos.len()));
+            let (a, b) = (keyed(&det), keyed(&refm));
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.0, y.0);
+                for k in 0..4 {
+                    assert!((x.1[k] - y.1[k]).length() < 1e-5, "bump={bump} position mismatch");
+                    assert!((x.2[k] - y.2[k]).length() < 1e-4, "bump={bump} normal mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refine_once_det_is_deterministic() {
+        let a = refine_once_det(&refine_once_det(&cube(true)));
+        let b = refine_once_det(&refine_once_det(&cube(true)));
+        assert_eq!(a.quads, b.quads);
+        assert!(a.pos.iter().zip(&b.pos).all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits)));
+        assert!(a.nrm.iter().zip(&b.nrm).all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits)));
+    }
+}
