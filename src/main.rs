@@ -1607,6 +1607,22 @@ impl UndoBook {
     }
 }
 
+/// CPU mirror of the smooth-brush tap pattern in brush.wgsl for texel (tx, ty) of a (d+1)^2 tile.
+/// Border texels are shared with the neighbour patch, so they are smoothed only along the edge; corners are not smoothed.
+#[allow(dead_code)]
+fn smooth_taps(tx: u32, ty: u32, d: u32) -> Vec<(u32, u32)> {
+    let (xl, xr) = (tx.saturating_sub(1), (tx + 1).min(d));
+    let (yu, yd) = (ty.saturating_sub(1), (ty + 1).min(d));
+    let on_x = tx == 0 || tx == d;
+    let on_y = ty == 0 || ty == d;
+    match (on_x, on_y) {
+        (true, true) => vec![],
+        (false, true) => vec![(xl, ty), (xr, ty)],
+        (true, false) => vec![(tx, yu), (tx, yd)],
+        _ => vec![(xl, ty), (xr, ty), (tx, yu), (tx, yd)],
+    }
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -4960,5 +4976,54 @@ mod undo_book_tests {
         assert_eq!(saved, 3);
         b.end_stroke();
         assert_eq!(b.undo().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod brush_border_tests {
+    use super::*;
+
+    #[test]
+    fn border_taps_stay_on_the_edge() {
+        let d = 16;
+        for k in 1..d {
+            for &(tx, ty) in &[(k, 0), (k, d), (0, k), (d, k)] {
+                for (x, y) in smooth_taps(tx, ty, d) {
+                    assert!((x == 0 || x == d) && tx == x || (y == 0 || y == d) && ty == y, "tap ({x},{y}) left the edge of ({tx},{ty})");
+                    assert!(x == tx || y == ty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corners_are_not_smoothed() {
+        for &(tx, ty) in &[(0, 0), (8, 0), (0, 8), (8, 8)] {
+            assert!(smooth_taps(tx, ty, 8).is_empty());
+        }
+    }
+
+    #[test]
+    fn neighbour_sees_the_same_taps_along_a_shared_edge() {
+        // Neighbour patch indexes the shared edge reversed (k -> d-k); the tap sets must match as positions along the edge.
+        let d = 32;
+        for k in 1..d {
+            let mut a: Vec<u32> = smooth_taps(k, 0, d).iter().map(|t| t.0).collect();
+            let mut b: Vec<u32> = smooth_taps(d - k, 0, d).iter().map(|t| d - t.0).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "edge position {k}");
+        }
+    }
+
+    #[test]
+    fn interior_uses_four_taps() {
+        assert_eq!(smooth_taps(3, 4, 8).len(), 4);
+    }
+
+    #[test]
+    fn brush_shader_keeps_the_border_rule() {
+        let b = include_str!("brush.wgsl");
+        assert!(b.contains("on_x && on_y") && b.contains("else if (on_y)") && b.contains("else if (on_x)"));
     }
 }
