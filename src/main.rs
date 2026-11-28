@@ -10168,6 +10168,106 @@ mod disp_level_error_tests {
 }
 
 #[cfg(test)]
+mod sculpted_scene_tests {
+    use super::*;
+
+    const ML: u32 = 6;
+    const RES: usize = 65;
+
+    fn scene(seed: u64) -> (Vec<SagePatch>, Vec<Vec<f32>>) {
+        let mut s = seed;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        let (mut patches, mut tabs) = (Vec::new(), Vec::new());
+        for _ in 0..200 {
+            let (amp, kx, ky, ph) = (0.02 + 0.3 * r() * r(), 0.5 + 11.0 * r() * r(), 0.5 + 11.0 * r() * r(), r() * 6.28);
+            let tile: Vec<f32> = (0..RES * RES)
+                .map(|i| amp * ((std::f32::consts::TAU * kx * (i % RES) as f32 / (RES - 1) as f32 + ph).sin() + (std::f32::consts::TAU * ky * (i / RES) as f32 / (RES - 1) as f32).sin()) * 0.5)
+                .collect();
+            let tab: Vec<f32> = disp_level_errors(&tile, RES, ML).iter().map(|e| e * amp).collect();
+            let distance = 1.0 + 60.0 * r();
+            patches.push(SagePatch {
+                info: PatchSelfInfo { geom_err: tab[0], disp_max: amp, curvature: 0.0, uncertainty: 0, tile_state: 2, age_frames: 0 },
+                importance: (0.3 + 0.7 * r()) / (1.0 + distance / 20.0),
+                distance,
+            });
+            tabs.push(tab);
+        }
+        (patches, tabs)
+    }
+
+    fn oracle(w: &[f32], tab: &[Vec<f32>], budget: f64) -> Vec<u32> {
+        let mut lv = vec![0u32; w.len()];
+        let mut used = w.len() as f64;
+        let mut heap = std::collections::BinaryHeap::new();
+        let push = |h: &mut std::collections::BinaryHeap<RefineStep>, i: usize, l: u32| {
+            if l < ML {
+                let u = w[i] as f64 * (tab[i][l as usize] - tab[i][l as usize + 1]) as f64 / (level_quads(l + 1) - level_quads(l));
+                if u > 0.0 {
+                    h.push(RefineStep { utility: u, idx: i, level: l });
+                }
+            }
+        };
+        for i in 0..w.len() {
+            push(&mut heap, i, 0);
+        }
+        while let Some(st) = heap.pop() {
+            let extra = level_quads(st.level + 1) - level_quads(st.level);
+            if used + extra <= budget {
+                used += extra;
+                lv[st.idx] = st.level + 1;
+                push(&mut heap, st.idx, st.level + 1);
+            }
+        }
+        lv
+    }
+
+    fn quads_at(score: &dyn Fn(&[u32]) -> f64, alloc: &dyn Fn(f64) -> Vec<u32>, target: f64) -> Option<f64> {
+        let (lo, hi) = (200.0f64, 1e8f64);
+        if score(&alloc(hi)) > target {
+            return None;
+        }
+        let (mut a, mut b) = (lo.ln(), hi.ln());
+        for _ in 0..40 {
+            let mid = 0.5 * (a + b);
+            if score(&alloc(mid.exp())) <= target { b = mid } else { a = mid }
+        }
+        Some(levels_quads(&alloc(b.exp())))
+    }
+
+    #[test]
+    fn sculpted_scene_allocator_vs_distance_lod() {
+        eprintln!("seed budget | weighted err: oracle model(0.5) fitted distLOD | quads used: oracle model fitted dist");
+        let mut eq = Vec::new();
+        for seed in [1u64, 2, 3] {
+            let (p, tab) = scene(seed);
+            let w: Vec<f32> = p.iter().map(|x| x.importance).collect();
+            let score = |lv: &[u32]| -> f64 { (0..lv.len()).map(|i| w[i] as f64 * tab[i][lv[i].min(ML) as usize] as f64).sum() };
+            let fitted = tab.iter().map(|t| fit_error_decay(t)).sum::<f32>() / tab.len() as f32;
+            for budget in [1_000.0, 5_000.0, 30_000.0] {
+                let lv = [oracle(&w, &tab, budget), allocate_levels(&p, budget), allocate_levels_decay(&p, budget, fitted), distance_lod_levels(&p, budget)];
+                let e: Vec<f64> = lv.iter().map(|l| score(l)).collect();
+                let q: Vec<f64> = lv.iter().map(|l| levels_quads(l)).collect();
+                eprintln!("{seed} {budget} | {:.4} {:.4} {:.4} {:.4} | {} {} {} {}", e[0], e[1], e[2], e[3], q[0], q[1], q[2], q[3]);
+                assert!(q.iter().all(|&x| x <= budget) && e.iter().all(|x| x.is_finite()));
+            }
+            let target = score(&oracle(&w, &tab, 30_000.0)) * 1.02;
+            let r = [
+                quads_at(&score, &|b| oracle(&w, &tab, b), target),
+                quads_at(&score, &|b| allocate_levels(&p, b), target),
+                quads_at(&score, &|b| allocate_levels_decay(&p, b, fitted), target),
+                quads_at(&score, &|b| distance_lod_levels(&p, b), target),
+            ];
+            eprintln!("seed {seed} quads at equal error (oracle@30k +2% = {target:.4}), fitted decay {fitted:.2}: oracle {:?} model {:?} fitted {:?} distLOD {:?}", r[0], r[1], r[2], r[3]);
+            eq.push(r);
+        }
+        assert!(eq.iter().all(|r| r[0].is_some()));
+    }
+}
+
+#[cfg(test)]
 mod sage_measured_score_tests {
     use super::sage_real_cage_tests::{cage, quad_reference};
     use super::*;
