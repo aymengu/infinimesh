@@ -2589,6 +2589,44 @@ fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], c
     out
 }
 
+/// State of `hold_visible`: the last visible importance of each patch and the frames since it was visible.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+struct VisibleHold {
+    last: Vec<f32>,
+    age: Vec<u32>,
+}
+
+/// SAGE visible-set hysteresis. A patch that stops being visible (importance 0) keeps a linearly fading importance
+/// `last * (1 - age / (hold_frames + 1))` for `hold_frames` frames, so the allocator neither drops it to level 0 at once nor
+/// restarts it from 0 when it re-enters. Visible patches pass unchanged and refresh the state. `hold_frames` 0 returns the input;
+/// a patch count different from the state's resets the state. Held importance never exceeds the last visible importance.
+/// Deterministic. Not wired.
+#[allow(dead_code)]
+fn hold_visible(state: &mut VisibleHold, patches: &[SagePatch], hold_frames: u32) -> Vec<SagePatch> {
+    if state.last.len() != patches.len() || state.age.len() != patches.len() {
+        state.last = vec![0.0; patches.len()];
+        state.age = vec![u32::MAX; patches.len()];
+    }
+    patches
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut out = *p;
+            if p.importance.is_finite() && p.importance > 0.0 {
+                state.last[i] = p.importance;
+                state.age[i] = 0;
+            } else if state.age[i] < hold_frames {
+                state.age[i] += 1;
+                out.importance = state.last[i] * (1.0 - state.age[i] as f32 / (hold_frames as f32 + 1.0));
+            } else {
+                state.age[i] = state.age[i].saturating_add(1).max(hold_frames);
+            }
+            out
+        })
+        .collect()
+}
+
 /// Baseline: classic distance LOD. Level = floor(s - log2(distance)) clamped to 0..=TILE_LEVEL, with one global offset `s`
 /// chosen (bisection) as the largest that still fits `quad_budget`. Uses distance only, ignores importance and error.
 /// Non-finite distance counts as infinitely far (level 0); distance below 1e-6 is clamped to 1e-6.
@@ -9915,6 +9953,77 @@ mod limit_blend_tests {
             );
             assert!(hist.iter().sum::<u32>() == n && n > 5);
             assert!(best_sum <= sums[0] + 1e-9, "per-patch best cannot be worse than fixed 0.75");
+        }
+    }
+}
+
+#[cfg(test)]
+mod visible_hold_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    fn sp(imp: f32) -> SagePatch {
+        SagePatch { info: PatchSelfInfo { geom_err: 1.0, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 }, importance: imp, distance: 5.0 }
+    }
+
+    #[test]
+    fn zero_hold_is_identity_and_hold_expires() {
+        let frames = [vec![sp(0.8), sp(0.5)], vec![sp(0.0), sp(0.5)], vec![sp(0.0), sp(0.5)], vec![sp(0.0), sp(0.5)], vec![sp(0.0), sp(0.5)]];
+        let mut st = VisibleHold::default();
+        for f in &frames {
+            let o = hold_visible(&mut st, f, 0);
+            assert!(o.iter().zip(f).all(|(a, b)| a.importance == b.importance));
+        }
+        let mut st = VisibleHold::default();
+        let imps: Vec<f32> = frames.iter().map(|f| hold_visible(&mut st, f, 2)[0].importance).collect();
+        assert_eq!(imps[0], 0.8);
+        assert!(imps[1] > 0.0 && imps[1] < 0.8 && imps[2] > 0.0 && imps[2] < imps[1], "{imps:?}");
+        assert_eq!((imps[3], imps[4]), (0.0, 0.0), "expired after hold_frames");
+    }
+
+    #[test]
+    fn never_exceeds_last_visible_and_survives_resizes_and_bad_values() {
+        let mut st = VisibleHold::default();
+        hold_visible(&mut st, &[sp(0.6), sp(f32::NAN)], 3);
+        let o = hold_visible(&mut st, &[sp(0.0), sp(-1.0)], 3);
+        assert!(o[0].importance <= 0.6 && o[0].importance > 0.0);
+        assert_eq!(o[1].importance, -1.0, "never visible: passes through untouched");
+        let o = hold_visible(&mut st, &[sp(0.0)], 3);
+        assert_eq!(o[0].importance, 0.0, "resized state starts empty");
+    }
+
+    #[test]
+    fn hysteresis_lowers_pop_on_both_cages() {
+        eprintln!("cage hold | mean quads | sum weighted err (held patches count) | sum pop (mode C, budget 5000)");
+        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1 };
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let tabs: Vec<Vec<f32>> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), 5)
+                })
+                .collect();
+            let raw: Vec<Vec<SagePatch>> = (0..12)
+                .map(|k| {
+                    let a = k as f32 * 0.09;
+                    cage_patches(&m, &infos, Vec3::new(3.0 * a.cos() + 3.0 * a.sin(), 2.0, -3.0 * a.sin() + 3.0 * a.cos()), 1.0, 1080.0)
+                })
+                .collect();
+            let mut pops = Vec::new();
+            for hold in [0u32, 4] {
+                let mut st = VisibleHold::default();
+                let frames: Vec<Vec<SagePatch>> = raw.iter().map(|f| hold_visible(&mut st, f, hold)).collect();
+                let r = run_sage_path(SageMode::SelfDescribing, &frames, &tabs, &cfg);
+                let pop: f64 = r.iter().map(|x| x.pop as f64).sum();
+                eprintln!("{name} {hold} | {:.0} | {:.3} | {:.0}", r.iter().map(|x| x.quads).sum::<f64>() / r.len() as f64, r.iter().map(|x| x.weighted_error).sum::<f64>(), pop);
+                assert!(r.iter().all(|x| x.quads <= cfg.budget.max(frames[0].len() as f64)));
+                pops.push(pop);
+            }
+            assert!(pops[1] < pops[0], "{name}: hold must lower pop, {pops:?}");
         }
     }
 }
