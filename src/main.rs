@@ -1628,6 +1628,11 @@ fn should_rebase(target_len: f32, dist: f64) -> bool {
     dist < 0.5 && (target_len as f64) > dist * 8.0
 }
 
+/// Rebase shifts are applied to f32 positions; the f64 sum keeps the absolute offset exact.
+fn accumulate_origin(origin: glam::DVec3, shift: Vec3) -> glam::DVec3 {
+    origin + shift.as_dvec3()
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -2095,6 +2100,8 @@ struct State {
     follow: bool,
     auto_subdiv: bool,
     lod_scale: f32,
+    /// Sum of all rebase shifts in f64: absolute position = cpu_pos + world_origin.
+    world_origin: glam::DVec3,
     stroke_dir: (f32, f32),
     deform: bool,
     deform_active: bool,
@@ -2610,6 +2617,7 @@ impl State {
             follow: true,
             auto_subdiv: true,
             lod_scale: 1.0,
+            world_origin: glam::DVec3::ZERO,
             stroke_dir: (1.0, 0.0),
             deform: false,
             deform_active: false,
@@ -3357,6 +3365,7 @@ impl State {
         if shift == Vec3::ZERO {
             return;
         }
+        self.world_origin = accumulate_origin(self.world_origin, shift);
         for p in self.mesh.cpu_pos.iter_mut() {
             *p -= shift;
         }
@@ -3486,6 +3495,7 @@ impl State {
         match upload_mesh(&self.device, &mesh) {
             Ok(m) => {
                 self.mesh = m;
+                self.world_origin = glam::DVec3::ZERO;
                 self.page = vec![NO_TILE; self.mesh.patch_count as usize];
                 self.clear_undo();
                 self.next_tile = 0;
@@ -5110,5 +5120,30 @@ mod camera_tests {
         for pitch in [-1.55f32, 0.0, 0.35, 1.55] {
             assert!((cam(2.0, pitch, 1.0).dir().length() - 1.0).abs() < 1e-5);
         }
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn f64_accumulation_is_exact_where_f32_drifts() {
+        let shift = Vec3::new(0.1, -0.2, 0.3);
+        let mut o = glam::DVec3::ZERO;
+        let mut f = Vec3::ZERO;
+        for _ in 0..10_000 {
+            o = accumulate_origin(o, shift);
+            f += shift;
+        }
+        let exact = shift.as_dvec3() * 10_000.0;
+        assert!((o - exact).length() < 1e-9);
+        assert!((f.as_dvec3() - exact).length() > 1e-6, "f32 sum should drift");
+    }
+
+    #[test]
+    fn opposite_shifts_cancel() {
+        let s = Vec3::new(3.7, 1.1, -9.9);
+        assert_eq!(accumulate_origin(accumulate_origin(glam::DVec3::ZERO, s), -s), glam::DVec3::ZERO);
     }
 }
