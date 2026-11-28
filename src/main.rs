@@ -10634,3 +10634,46 @@ mod uv_f32_error_tests {
         assert!(first_bad.is_some(), "f32 uv must run out of precision somewhere in depth 0..=30");
     }
 }
+
+/// Two-float (hi, lo) representation of one uv coordinate `(tx + gi/r) / 2^d`: `hi` is the f32 nearest to the exact
+/// value, `lo` the f32 nearest to the remainder (double-float). Pure CPU prototype; exact value computed in f64
+/// (tx < 2^53 so tx, gi/r and the power of two are exact).
+#[allow(dead_code)]
+fn split_uv(tx: u64, d: u32, gi: u32, r: u32) -> (f32, f32) {
+    let exact = (tx as f64 + gi as f64 / r as f64) / 2f64.powi(d as i32);
+    let hi = exact as f32;
+    (hi, (exact - hi as f64) as f32)
+}
+
+#[allow(dead_code)]
+fn join_uv(hi: f32, lo: f32) -> f64 {
+    hi as f64 + lo as f64
+}
+
+#[cfg(test)]
+mod split_uv_tests {
+    use super::*;
+
+    #[test]
+    fn split_uv_round_trip() {
+        let r = 1u32 << TILE_LEVEL;
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 11
+        };
+        for d in 0..=40u32 {
+            let mask = (1u64 << d) - 1;
+            let quad = 2f64.powi(-(d as i32 + TILE_LEVEL as i32));
+            let mut worst = 0f64;
+            for i in 0..1000u32 {
+                let (tx, gi) = if i < 2 { (mask, r) } else { (rnd() & mask, (rnd() % (r as u64 + 1)) as u32) };
+                let (hi, lo) = split_uv(tx, d, gi, r);
+                let exact = (tx as f64 + gi as f64 / r as f64) / 2f64.powi(d as i32);
+                worst = worst.max((join_uv(hi, lo) - exact).abs() / quad);
+                assert!(lo.abs() <= hi.abs() * 2f32.powi(-23) + f32::MIN_POSITIVE, "lo must be below one ulp of hi");
+            }
+            assert!(worst <= 0.5, "depth {d}: hi/lo error {worst} finest quads");
+        }
+    }
+}
