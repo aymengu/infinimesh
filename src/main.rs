@@ -2753,9 +2753,34 @@ fn sage_mode_hud_line(m: SageMode) -> String {
     format!("SAGE {}: {} (M)", m.key(), m.label())
 }
 
+/// Max patch count for which the CPU fills the SAGE caps buffer each frame (the allocator is O(n log n) on the CPU).
+const SAGE_CAPS_MAX_PATCHES: usize = 50_000;
+
+/// HUD text of the SAGE caps path: `off`, `over limit` (too many patches for the CPU fill) or `on N capped / M` where N counts
+/// the cap words below `u32::MAX` in `caps`. Pure.
+#[allow(dead_code)]
+fn sage_caps_hud_line(enabled: bool, caps: &[u32], patch_count: usize) -> String {
+    if !enabled {
+        return "SAGE caps: off".to_string();
+    }
+    if patch_count > SAGE_CAPS_MAX_PATCHES {
+        return format!("SAGE caps: off ({patch_count} patches > {SAGE_CAPS_MAX_PATCHES} limit)");
+    }
+    let capped = caps.iter().filter(|&&c| c != u32::MAX).count();
+    format!("SAGE caps: on {capped} capped / {}", caps.len())
+}
+
 #[cfg(test)]
 mod sage_mode_switch_tests {
     use super::*;
+
+    #[test]
+    fn caps_hud_line_off_on_and_over_limit() {
+        assert_eq!(sage_caps_hud_line(false, &[], 10), "SAGE caps: off");
+        assert_eq!(sage_caps_hud_line(true, &[3, u32::MAX, 0, u32::MAX], 4), "SAGE caps: on 2 capped / 4");
+        assert_eq!(sage_caps_hud_line(true, &[], SAGE_CAPS_MAX_PATCHES + 1), format!("SAGE caps: off ({} patches > {} limit)", SAGE_CAPS_MAX_PATCHES + 1, SAGE_CAPS_MAX_PATCHES));
+        assert_eq!(sage_caps_hud_line(true, &[], 0), "SAGE caps: on 0 capped / 0");
+    }
 
     #[test]
     fn next_mode_cycles_all_six_and_wraps() {
