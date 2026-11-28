@@ -115,6 +115,6 @@ fn recull_reuses_patch_r_hiz_test_and_list_packing() {
 fn multi_instance_vertex_entry_exists_and_shares_the_core() {
     let src = include_str!("../src/shader.wgsl");
     assert!(src.contains("fn vs_mi("), "vs_mi entry missing");
-    assert_eq!(src.matches("vs_core(vi").count(), 2, "vs and vs_mi must both call vs_core");
+    assert_eq!(src.matches("return vs_core(vi").count(), 2, "vs and vs_mi must both call vs_core");
     assert!(src.matches("lists[").count() == 1, "the lists decode must live only in vs_core");
 }
