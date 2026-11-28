@@ -52,8 +52,14 @@ fn reset(@builtin(local_invocation_index) i: u32) {
   if (i < NL) {
     atomicStore(&args[i * 5u + 1u], 0u);
   }
+  if (i < NL && i * 5u + 1u < arrayLength(&args2)) {
+    atomicStore(&args2[i * 5u + 1u], 0u);
+  }
   if (i < 6u) {
     atomicStore(&args[STAT + i], 0u);
+    if (STAT + i < arrayLength(&args2)) {
+      atomicStore(&args2[STAT + i], 0u);
+    }
   }
   if (i == 0u) {
     atomicStore(&qctl[Q_REJ], 0u);
