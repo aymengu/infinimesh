@@ -1676,6 +1676,24 @@ fn max_tiles_for(budget: u64, tile_bytes: u64, patch_count: u32) -> u32 {
     ((budget / tile_bytes.max(1)).min(patch_count as u64)).max(1) as u32
 }
 
+/// Bytes of one tile at resolution `res` (alias of `tile_bytes`; res 256 is today's tile).
+#[allow(dead_code)]
+fn tile_bytes_for_res(res: u32) -> u64 {
+    tile_bytes(res)
+}
+
+/// How many tiles of one resolution fit in `budget` bytes (no per-patch cap, may be 0).
+#[allow(dead_code)]
+fn pool_capacity(budget: u64, res: u32) -> u32 {
+    (budget / tile_bytes_for_res(res).max(1)).min(u32::MAX as u64) as u32
+}
+
+/// Total bytes of a tile mix given as (resolution, count) pairs.
+#[allow(dead_code)]
+fn mix_bytes(mix: &[(u32, u32)]) -> u64 {
+    mix.iter().map(|&(r, n)| tile_bytes_for_res(r) * n as u64).sum()
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -5918,6 +5936,22 @@ mod queue_wiring_tests {
         assert_eq!(PageEntry { slot: PAGE_SLOT_MAX + 1, level: 0, flags: 0 }.pack(), None);
         assert_eq!(PageEntry { slot: 0, level: 8, flags: 0 }.pack(), None);
         assert_eq!(PageEntry { slot: 0, level: 0, flags: 32 }.pack(), None);
+    }
+
+    #[test]
+    fn tile_pool_sizing_per_resolution() {
+        assert_eq!(tile_bytes_for_res(256), tile_bytes(256));
+        assert_eq!(pool_capacity(0, 256), 0);
+        let b = 1u64 << 30;
+        let c256 = pool_capacity(b, 256) as u64;
+        let c128 = pool_capacity(b, 128) as u64;
+        let c32 = pool_capacity(b, 32) as u64;
+        assert!(c128 > 3 * c256 && c128 < 5 * c256, "halving the resolution gives about 4x tiles ((d+1)^2 texels)");
+        assert!(c32 > 50 * c256);
+        assert_eq!(pool_capacity(u64::MAX, 32), u32::MAX);
+        assert_eq!(mix_bytes(&[]), 0);
+        assert_eq!(mix_bytes(&[(256, 2), (128, 4)]), 2 * tile_bytes(256) + 4 * tile_bytes(128));
+        assert!(mix_bytes(&[(256, 1)]) <= b);
     }
 
     #[test]
