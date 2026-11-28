@@ -1529,6 +1529,7 @@ enum Action {
     ToggleNoise,
     ToggleVsync,
     ToggleCtrlV2,
+    ToggleBlend025,
     ToggleCull,
     CycleBrush,
     ToggleFollow,
@@ -1726,6 +1727,12 @@ fn eval_pos_blend_cpu(p: &[Vec3; 4], n: &[Vec3; 4], uv: (f32, f32), blend: f32) 
 #[allow(dead_code)]
 fn blend_for(low: bool) -> f32 {
     if low { 0.25 } else { 0.75 }
+}
+
+/// `Uniforms::cfg4` for the blend toggle: x = `blend_for(low)`, the rest reserved (0).
+#[allow(dead_code)]
+fn cfg4_for(low: bool) -> [f32; 4] {
+    [blend_for(low), 0.0, 0.0, 0.0]
 }
 
 /// CPU mirror of `eval_nrm` in src/common.wgsl: normalised bilinear blend of the corner normals.
@@ -3902,6 +3909,8 @@ struct State {
     phase2: bool,
     phase2_stats: [u32; 2],
     ctrl_v2: bool,
+    /// SAGE: draw patches with blend 0.25 instead of 0.75 (default off)
+    blend_low: bool,
     ctrl_dq: f64,
     ctrl_step: f32,
     cs_seed: wgpu::ComputePipeline,
@@ -4472,6 +4481,7 @@ impl State {
             phase2: false,
             phase2_stats: [0; 2],
             ctrl_v2: false,
+            blend_low: false,
             ctrl_dq: 0.0,
             ctrl_step: 0.0,
             cs_seed,
@@ -5740,6 +5750,7 @@ impl State {
             Action::ToggleLod => self.lod = !self.lod,
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
             Action::ToggleCtrlV2 => self.ctrl_v2 = !self.ctrl_v2,
+            Action::ToggleBlend025 => self.blend_low = !self.blend_low,
             Action::TogglePhase2 => {
                 self.phase2 = !self.phase2;
                 self.rebuild_bgs();
@@ -6090,7 +6101,7 @@ impl State {
             ],
             cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, self.q_cap as f32, if self.phase2 { 1.0 } else { 0.0 }],
             vpr: [vx / w, vy / h, vw / w, vh / h],
-            cfg4: [blend_for(false), 0.0, 0.0, 0.0],
+            cfg4: cfg4_for(self.blend_low),
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
         if self.phase2 {
@@ -6380,6 +6391,8 @@ impl State {
             ui.toggle(ix, y, iwr, "Noise", self.noise, Action::ToggleNoise, accent);
             y += 30.0;
             ui.toggle(ix, y, iwr, "Budget controller v2", self.ctrl_v2, Action::ToggleCtrlV2, accent);
+            y += 30.0;
+            ui.toggle(ix, y, iwr, "Patch blend 0.25 (J)", self.blend_low, Action::ToggleBlend025, accent);
         }
 
         // ---------------- BOTTOM PANEL ----------------
@@ -6842,6 +6855,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyD => s.apply(Action::ToggleNoise),
                         KeyCode::KeyV => s.apply(Action::ToggleVsync),
                         KeyCode::KeyK => s.apply(Action::ToggleCtrlV2),
+                        KeyCode::KeyJ => s.apply(Action::ToggleBlend025),
                         KeyCode::KeyC => s.apply(Action::ToggleCull),
                         KeyCode::KeyR => s.cam = Camera::new(),
                         KeyCode::KeyX => s.reset_sculpt = true,
@@ -8151,6 +8165,18 @@ mod hiz_model_tests {
         for t in ["ceil(log2(max(max(wpx, hpx), 1.0)))", "clamp(mip, 0, i32(u.cfg2.y) - 1)", "let dn = near / (dist - r);", "dn * 1.02 < hz"] {
             assert!(cull.contains(t), "cull.wgsl lost `{t}`");
         }
+    }
+}
+
+#[cfg(test)]
+mod blend_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn blend_toggle_cfg4_values() {
+        assert_eq!(cfg4_for(false), [0.75, 0.0, 0.0, 0.0]);
+        assert_eq!(cfg4_for(true), [0.25, 0.0, 0.0, 0.0]);
+        assert!(Action::ToggleBlend025 != Action::ToggleCtrlV2);
     }
 }
 
