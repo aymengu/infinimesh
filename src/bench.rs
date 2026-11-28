@@ -2,7 +2,7 @@
 //! Everything here is pure and deterministic (no RNG, no clock) so two runs see identical conditions.
 #![allow(dead_code)]
 
-use super::{mesh_self_infos, visual_importance, Mesh, SageFrameMetrics, SageMode, SagePatch};
+use super::{eval_pos_blend_cpu, measured_level_errors, mesh_self_infos, run_sage_path, visual_importance, Mesh, SageFrameMetrics, SageMode, SagePatch, SageRunConfig};
 use glam::{Mat4, Vec3, Vec4};
 
 /// One camera of the bench path: looks from `eye` at `target`.
@@ -111,6 +111,70 @@ pub fn bench_frames(mesh: &Mesh, path: &[BenchCam], viewport: (u32, u32)) -> Vec
         frames.push(frame);
     }
     frames
+}
+
+/// Fixed bench settings: frames on the path, viewport, highest level of the per-patch error tables.
+pub const BENCH_FRAMES: usize = 60;
+pub const BENCH_VIEWPORT: (u32, u32) = (1280, 720);
+const BENCH_TABLE_LEVEL: u32 = 5;
+/// The bench refines the cage to at least this many quads (the viewer's 200k would make the CPU-only run take minutes).
+pub const BENCH_MIN_PATCHES: usize = 1500;
+
+/// Parsed `--bench model.obj [out.csv]` command line.
+#[derive(Debug, PartialEq)]
+pub struct BenchArgs {
+    pub model: String,
+    pub out: Option<String>,
+}
+
+/// `args` as given by `std::env::args()` (program name first). None when the command is not `--bench`; Some(Err) when the
+/// model path is missing or there are extra arguments.
+pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
+    if args.get(1).map(String::as_str) != Some("--bench") {
+        return None;
+    }
+    Some(match (args.get(2), args.get(3), args.get(4)) {
+        (Some(m), o, None) => Ok(BenchArgs { model: m.clone(), out: o.cloned() }),
+        (None, ..) => Err("usage: infinimesh --bench model.obj [out.csv]".to_string()),
+        _ => Err("too many arguments; usage: infinimesh --bench model.obj [out.csv]".to_string()),
+    })
+}
+
+/// Runs all six modes on the same path with the same `SageRunConfig` and returns the CSV (`bench_report_csv`). Identical
+/// conditions: path = `BENCH_FRAMES` cameras orbiting the mesh bounding box centre at 2.5 x its half diagonal, viewport
+/// `BENCH_VIEWPORT`, budget = 16 quads per cage quad, decay 0.9, floor 0.4, 400 px/unit, min 0.05 px, step limit 1, no hold.
+/// Error tables are MEASURED against the engine's own patch surface (blend 0.75, continuous) for levels 0..=5, so they say how
+/// well a tessellation level reproduces that surface, not how close it is to the Catmull-Clark limit. `gpu_ms` is never set
+/// (CPU-only run). `cpu_ms` is the allocator wall time and varies between runs; every other column is deterministic.
+pub fn run_bench(mesh: &Mesh, frames: usize) -> String {
+    if mesh.quads.is_empty() || mesh.pos.is_empty() {
+        return bench_report_csv(&[]);
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in mesh.pos.iter().filter(|p| p.is_finite()) {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let (centre, half_diag) = ((lo + hi) * 0.5, ((hi - lo) * 0.5).length().max(1e-6));
+    let path = bench_camera_path(frames, half_diag * 2.5, centre);
+    let patch_frames = bench_frames(mesh, &path, BENCH_VIEWPORT);
+    let tabs: Vec<Vec<f32>> = mesh
+        .quads
+        .iter()
+        .map(|q| {
+            if q.iter().any(|&i| i as usize >= mesh.pos.len() || i as usize >= mesh.nrm.len()) {
+                return vec![0.0];
+            }
+            let (p, n) = (q.map(|i| mesh.pos[i as usize]), q.map(|i| mesh.nrm[i as usize]));
+            measured_level_errors(&p, &n, &|uv| eval_pos_blend_cpu(&p, &n, uv, 0.75), BENCH_TABLE_LEVEL)
+        })
+        .collect();
+    let cfg = SageRunConfig { budget: mesh.quads.len() as f64 * 16.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
+    let mut all: Vec<SageFrameMetrics> = Vec::new();
+    for mode in SageMode::ALL {
+        all.extend(run_sage_path(mode, &patch_frames, &tabs, &cfg));
+    }
+    bench_report_csv(&all)
 }
 
 /// Column header of `bench_report_csv`.
@@ -270,5 +334,34 @@ mod tests {
         }
         let g = bench_frames(&m, &path, (320, 240));
         assert!(f.iter().zip(&g).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.importance == y.importance && x.distance == y.distance)));
+    }
+
+    #[test]
+    fn bench_cli_args() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_bench_args(&a(&["x"])), None);
+        assert_eq!(parse_bench_args(&a(&["x", "m.obj"])), None);
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()) })));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench"])), Some(Err(_))));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "a", "b", "c"])), Some(Err(_))));
+    }
+
+    #[test]
+    fn run_bench_six_modes_deterministic_columns() {
+        // two curved quads of a cube-like corner
+        let n = |x: f32, y: f32, z: f32| Vec3::new(x, y, z).normalize();
+        let pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.2), Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 0.2)];
+        let nrm = vec![n(0.0, 0.0, 1.0), n(0.3, 0.0, 1.0), n(0.3, 0.3, 1.0), n(0.0, 0.3, 1.0), n(0.6, 0.0, 1.0), n(0.6, 0.3, 1.0)];
+        let m = Mesh { pos, nrm, quads: vec![[0, 1, 2, 3], [1, 4, 5, 2]] };
+        let strip = |csv: &str| csv.lines().map(|l| l.split(',').take(6).collect::<Vec<_>>().join(",")).collect::<Vec<_>>();
+        let (a, b) = (run_bench(&m, 3), run_bench(&m, 3));
+        assert_eq!(strip(&a), strip(&b));
+        for key in ["A", "B", "C", "D", "E", "F"] {
+            let rows = a.lines().filter(|l| l.starts_with(&format!("{key},"))).count();
+            assert_eq!(rows, 3 + 2, "mode {key}");
+        }
+        assert!(a.starts_with(REPORT_HEADER));
+        assert!(run_bench(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, 3).lines().count() == 1);
     }
 }

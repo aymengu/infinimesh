@@ -22,7 +22,9 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
   `bench_report_csv` writes the per-frame metrics plus per-mode mean and p95 rows with a fixed column order (`gpu_ms` empty when unmeasured).
   Key M cycles the selected SAGE mode A..F (HUD row `SAGE A: original (M)`); this is a label only for now, the renderer still runs the original path.
   `bench_frames` turns a mesh plus the path into per-frame `SagePatch` lists (projected area, view angle, curvature and motion give the importance; back-facing and off-screen quads get 0).
-  Still to come: the headless `--bench` run that feeds these frames to all six modes.
+  **Run it:** `infinimesh --bench model.obj [out.csv]` (no window or GPU needed) replays all six modes on the same 60-frame orbit, same viewport, same budget
+  (16 quads per cage quad) and prints or writes the CSV. The cage is refined to >= 1500 quads for speed. Error tables are measured against the engine's own
+  patch surface (not the Catmull-Clark limit), `gpu_ms` stays empty, and `cpu_ms` is only the allocator's CPU time. Results and caveats go in `docs/DECISIONS.md`.
 
 ## Deviations / honest limits
 Detail finer than the 256x256 displacement tile of an edited patch is interpolated, and the patch surface is an approximation of the subdivision limit surface (see `docs/ARCHITECTURE.md`, known weak points).

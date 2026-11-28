@@ -7169,6 +7169,28 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(parsed) = bench::parse_bench_args(&argv) {
+        let code = match parsed.and_then(|a| {
+            REFINE_MIN.store(bench::BENCH_MIN_PATCHES, Ordering::Relaxed);
+            let mesh = load_obj(Path::new(&a.model))?;
+            let csv = bench::run_bench(&mesh, bench::BENCH_FRAMES);
+            match &a.out {
+                Some(o) => std::fs::write(o, &csv).map_err(|e| format!("write {o}: {e}")),
+                None => {
+                    print!("{csv}");
+                    Ok(())
+                }
+            }
+        }) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App { state: None, initial: std::env::args().nth(1) };
