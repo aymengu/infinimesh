@@ -2370,6 +2370,21 @@ fn plan_frame(prev_levels: &[u32], patches: &[SagePatch], tile_bytes: u64, budge
     FramePlan { levels, resident, uploads }
 }
 
+/// SAGE: one fresh self-info record per quad of `m` (`self_info_from_patch` on the quad's corners and vertex normals, disp_max 0).
+/// A quad with an out-of-range vertex index gets an all-zero record instead of panicking. Not wired.
+#[allow(dead_code)]
+fn mesh_self_infos(m: &Mesh) -> Vec<PatchSelfInfo> {
+    m.quads
+        .iter()
+        .map(|q| {
+            if q.iter().any(|&i| i as usize >= m.pos.len() || i as usize >= m.nrm.len()) {
+                return PatchSelfInfo { geom_err: 0.0, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 0, age_frames: 0 };
+            }
+            self_info_from_patch(&q.map(|i| m.pos[i as usize]), &q.map(|i| m.nrm[i as usize]), 0.0)
+        })
+        .collect()
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8739,5 +8754,65 @@ mod sage_suite_tests {
         assert!(a.iter().zip(&b).all(|(x, y)| x.distance == y.distance && x.importance == y.importance));
         let c = synthetic_scene(SceneKind::FarClutter, 50, 1);
         assert!(a.iter().zip(&c).any(|(x, y)| x.distance != y.distance));
+    }
+}
+
+#[cfg(test)]
+mod mesh_self_info_tests {
+    use super::*;
+
+    fn cube(smooth: bool) -> Mesh {
+        let c = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let corners = [c(-1., -1., -1.), c(1., -1., -1.), c(1., 1., -1.), c(-1., 1., -1.), c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)];
+        let faces: [[usize; 4]; 6] = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]];
+        let (mut pos, mut nrm, mut quads) = (vec![], vec![], vec![]);
+        if smooth {
+            pos = corners.to_vec();
+            nrm = corners.iter().map(|p| p.normalize()).collect();
+            quads = faces.iter().map(|f| f.map(|i| i as u32)).collect();
+        } else {
+            for f in &faces {
+                let n = (corners[f[1]] - corners[f[0]]).cross(corners[f[2]] - corners[f[1]]).normalize();
+                let base = pos.len() as u32;
+                for &i in f {
+                    pos.push(corners[i]);
+                    nrm.push(n);
+                }
+                quads.push([base, base + 1, base + 2, base + 3]);
+            }
+        }
+        Mesh { pos, nrm, quads }
+    }
+
+    #[test]
+    fn one_record_per_quad() {
+        assert_eq!(mesh_self_infos(&cube(true)).len(), 6);
+        assert!(mesh_self_infos(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn flat_plane_cage_is_flat() {
+        let pos: Vec<Vec3> = (0..9).map(|i| Vec3::new((i % 3) as f32, (i / 3) as f32, 0.0)).collect();
+        let quads = vec![[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]];
+        let m = Mesh { nrm: vec![Vec3::Z; 9], pos, quads };
+        for i in mesh_self_infos(&m) {
+            assert!(i.geom_err < 1e-6 && i.curvature < 1e-3, "{i:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_cube_bends_more_than_sharp_cube() {
+        let (a, b) = (mesh_self_infos(&cube(true)), mesh_self_infos(&cube(false)));
+        for (s, h) in a.iter().zip(&b) {
+            assert!(s.curvature > h.curvature + 0.1 && s.geom_err > h.geom_err, "{s:?} {h:?}");
+        }
+    }
+
+    #[test]
+    fn degenerate_and_bad_indices_never_panic_or_nan() {
+        let m = Mesh { pos: vec![Vec3::ZERO; 4], nrm: vec![Vec3::ZERO; 4], quads: vec![[0, 1, 2, 3], [0, 1, 2, 99]] };
+        for i in mesh_self_infos(&m) {
+            assert!(i.geom_err.is_finite() && i.curvature.is_finite());
+        }
     }
 }
