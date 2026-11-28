@@ -26,6 +26,11 @@ pieces of which patch are worth drawing and generates their vertices procedurall
 5. Render: for l in 0..NL one `draw_indexed_indirect` (l <= IDX_MAX) or `draw_indirect`; instance count comes from the GPU counter. Level uniform via dynamic offset `l*256`.
 6. Hi-Z build for the next frame. Stats readback adjusts `lod_scale` to hold the quad budget.
 
+## Optional node-queue culling (key Q, default off)
+`cull_queue` replaces the per-thread DFS by `seed` + R x (`next_round`, indirect `expand`) + `drain` (`State::record_cull_queue`, cull.wgsl). Queue nodes are
+`(d | pid<<6, txl, tyl, txh | tyh<<16)`; two ping-pong buffers (`q_nodes`, capacity `node_queue_capacity`), control words in `q_ctl`, copied to `q_disp` for the indirect dispatch
+(a buffer cannot be STORAGE and INDIRECT in one dispatch). Same `lists` output and STAT counters: STAT+4 = queue full, STAT+5 = nodes left after the last round. Design: docs/DECISIONS.md.
+
 ## Encodings that must stay in sync (cull.wgsl writes, shader.wgsl reads)
 `lists` entry = vec4<u32>:
 - x = `pid | (((txh>>5) | ((tyh>>5)<<3)) << 26)`  (pid uses 26 bits)

@@ -1473,6 +1473,7 @@ enum Action {
     SubdivDown,
     ToggleLod,
     ToggleOcclusion,
+    ToggleCullQueue,
     ToggleWire,
     ToggleHeat,
     ToggleSculpt,
@@ -1679,6 +1680,13 @@ fn node_children_packed(w: [u32; 4]) -> [[u32; 4]; 4] {
 fn node_queue_capacity(patch_count: u32, rounds: u32) -> u32 {
     (patch_count as u64 * 4 * (1 + rounds as u64 / 8)).clamp(1024, 1 << 24) as u32
 }
+
+/// Number of expand rounds per frame: one per quadtree depth the shader can split to, `lmax - TILE_LEVEL + 1`.
+fn queue_rounds(lmax: usize) -> u32 {
+    (lmax.min(SHADER_MAX_LEVEL).saturating_sub(TILE_LEVEL) + 1) as u32
+}
+
+const QUEUE_ROUNDS_MAX: u32 = (SHADER_MAX_LEVEL - TILE_LEVEL + 1) as u32;
 
 fn human(n: f64) -> String {
     if !n.is_finite() {
@@ -2114,6 +2122,17 @@ struct State {
 
     render_bg: Option<wgpu::BindGroup>,
     cull_bg: Option<wgpu::BindGroup>,
+    cull_bg_b: Option<wgpu::BindGroup>,
+    cs_qreset: wgpu::ComputePipeline,
+    cs_seed: wgpu::ComputePipeline,
+    cs_next: wgpu::ComputePipeline,
+    cs_expand: wgpu::ComputePipeline,
+    cs_drain: wgpu::ComputePipeline,
+    q_ctl: wgpu::Buffer,
+    q_disp: wgpu::Buffer,
+    q_nodes: [wgpu::Buffer; 2],
+    q_cap: u32,
+    cull_queue: bool,
     brush_bg: Option<wgpu::BindGroup>,
     hiz_bgs: Vec<(wgpu::BindGroup, u32, u32)>,
 
@@ -2305,6 +2324,9 @@ impl State {
                 ent(5, cs, sto(false)),
                 ent(6, cs, sto(false)),
                 ent(8, cs, sto(true)),
+                ent(9, cs, sto(true)),
+                ent(10, cs, sto(false)),
+                ent(11, cs, sto(false)),
                 ent(
                     7,
                     cs,
@@ -2413,6 +2435,11 @@ impl State {
         };
         let cs_reset = mk_compute("reset", &bgl_cull, &cull_sm, "reset");
         let cs_cull = mk_compute("cull", &bgl_cull, &cull_sm, "cull");
+        let cs_qreset = mk_compute("qreset", &bgl_cull, &cull_sm, "qreset");
+        let cs_seed = mk_compute("seed", &bgl_cull, &cull_sm, "seed");
+        let cs_next = mk_compute("next_round", &bgl_cull, &cull_sm, "next_round");
+        let cs_expand = mk_compute("expand", &bgl_cull, &cull_sm, "expand");
+        let cs_drain = mk_compute("drain", &bgl_cull, &cull_sm, "drain");
         let cs_brush = mk_compute("brush", &bgl_brush, &brush_sm, "brush");
         let cs_hiz_depth = mk_compute("hiz_depth", &bgl_hiz_depth, &hiz_sm, "from_depth");
         let cs_hiz_mip = mk_compute("hiz_mip", &bgl_hiz_mip, &hiz_sm, "from_mip");
@@ -2537,6 +2564,27 @@ impl State {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         });
+        let q_ctl = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qctl"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let q_disp = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("qdisp"),
+            size: 16,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let q_dummy = || {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qnodes_off"),
+                size: 64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let q_nodes = [q_dummy(), q_dummy()];
         let rb_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: (ARGS_U32 * 4) as u64,
@@ -2617,6 +2665,17 @@ impl State {
             overlay_pipe,
             cs_reset,
             cs_cull,
+            cs_qreset,
+            cs_seed,
+            cs_next,
+            cs_expand,
+            cs_drain,
+            q_ctl,
+            q_disp,
+            q_nodes,
+            q_cap: 0,
+            cull_queue: false,
+            cull_bg_b: None,
             cs_brush,
             cs_hiz_depth,
             cs_hiz_mip,
@@ -2715,7 +2774,61 @@ impl State {
         s
     }
 
+    /// Node work queue culling: seed, then one `next_round` + indirect `expand` per depth round, then `drain` (docs/DECISIONS.md).
+    /// `cull_bg` binds (in = nodes[0], out = nodes[1]), `cull_bg_b` the swapped pair; seed writes nodes[0].
+    fn record_cull_queue(&self, enc: &mut wgpu::CommandEncoder, pc: u32) {
+        let a = self.cull_bg.as_ref().unwrap();
+        let b = self.cull_bg_b.as_ref().unwrap();
+        let rounds = queue_rounds(self.lmax);
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_seed"), timestamp_writes: None });
+            pass.set_bind_group(0, a, &[]);
+            pass.set_pipeline(&self.cs_reset);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(&self.cs_qreset);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_bind_group(0, b, &[]);
+            pass.set_pipeline(&self.cs_seed);
+            pass.dispatch_workgroups((pc + 63) / 64, 1, 1);
+        }
+        for k in 0..=rounds {
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_next"), timestamp_writes: None });
+                pass.set_bind_group(0, a, &[]);
+                pass.set_pipeline(&self.cs_next);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.q_ctl, 8, &self.q_disp, 0, 12);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_expand"), timestamp_writes: None });
+            pass.set_bind_group(0, if k % 2 == 0 { a } else { b }, &[]);
+            pass.set_pipeline(if k == rounds { &self.cs_drain } else { &self.cs_expand });
+            pass.dispatch_workgroups_indirect(&self.q_disp, 0);
+        }
+    }
+
+    /// Allocates the node queue buffers when the queue path is on (tiny placeholders otherwise).
+    fn resize_queue(&mut self) {
+        let mk = |device: &wgpu::Device, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("qnodes"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        if !self.cull_queue {
+            self.q_cap = 0;
+            self.q_nodes = [mk(&self.device, 64), mk(&self.device, 64)];
+            return;
+        }
+        let lim = (self.device.limits().max_storage_buffer_binding_size as u64 / 16).min(1 << 24) as u32;
+        let cap = node_queue_capacity(self.mesh.patch_count, QUEUE_ROUNDS_MAX).min(lim) & !3;
+        self.q_cap = cap;
+        self.q_nodes = [mk(&self.device, cap as u64 * 16), mk(&self.device, cap as u64 * 16)];
+    }
+
     fn rebuild_bgs(&mut self) {
+        self.resize_queue();
         let m = &self.mesh;
         self.render_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("render_bg"),
@@ -2742,6 +2855,27 @@ impl State {
                 wgpu::BindGroupEntry { binding: 6, resource: self.args_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.hiz.all) },
                 wgpu::BindGroupEntry { binding: 8, resource: m.cbs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
+            ],
+        }));
+        self.cull_bg_b = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cull_bg_b"),
+            layout: &self.bgl_cull,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: m.verts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: m.quads.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: m.pbs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: m.dmax.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: m.lists.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.args_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.hiz.all) },
+                wgpu::BindGroupEntry { binding: 8, resource: m.cbs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
             ],
         }));
         self.brush_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3746,6 +3880,10 @@ impl State {
             }
             Action::ToggleLod => self.lod = !self.lod,
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
+            Action::ToggleCullQueue => {
+                self.cull_queue = !self.cull_queue;
+                self.rebuild_bgs();
+            }
             Action::ToggleWire => {
                 if self.wire_supported {
                     self.wire = !self.wire;
@@ -4079,7 +4217,7 @@ impl State {
                 if self.noise { 0.4 } else { 0.25 },
                 if self.next_tile > 0 { DISP_CLAMP } else { 0.0 },
             ],
-            cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, 0.0, 0.0],
+            cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, self.q_cap as f32, 0.0],
             vpr: [vx / w, vy / h, vw / w, vh / h],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
@@ -4393,8 +4531,8 @@ impl State {
                     ("Normal cone", st[STAT_BASE + 1] as u64, 0x5b6472),
                     ("Occlusion · drawn", st[STAT_BASE + 2] as u64, accent),
                     ("Dropped (list full)", st[STAT_BASE + 3] as u64, 0xd9534f),
-                    ("DFS stack full", st[STAT_BASE + 4] as u64, 0xd9534f),
-                    ("DFS guard hit", st[STAT_BASE + 5] as u64, 0xd9534f),
+                    ("Stack/queue full", st[STAT_BASE + 4] as u64, 0xd9534f),
+                    ("Guard / rounds left", st[STAT_BASE + 5] as u64, 0xd9534f),
                 ];
                 for (l, n, col) in rows.iter() {
                     ui.textc(ix, y + 7.0, 12.0, l, txt);
@@ -4560,7 +4698,9 @@ impl State {
             pass.dispatch_workgroups(brush_count, bpr * bpr, 1);
         }
 
-        {
+        if self.cull_queue && self.q_cap > 0 {
+            self.record_cull_queue(&mut enc, pc);
+        } else {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull"), timestamp_writes: None });
             pass.set_bind_group(0, self.cull_bg.as_ref().unwrap(), &[]);
             pass.set_pipeline(&self.cs_reset);
@@ -4767,6 +4907,7 @@ impl ApplicationHandler for App {
                         KeyCode::ArrowDown | KeyCode::Minus => s.apply(Action::SubdivDown),
                         KeyCode::KeyL => s.apply(Action::ToggleLod),
                         KeyCode::KeyO => s.apply(Action::ToggleOcclusion),
+                        KeyCode::KeyQ => s.apply(Action::ToggleCullQueue),
                         KeyCode::KeyW => s.apply(Action::ToggleWire),
                         KeyCode::KeyH => s.apply(Action::ToggleHeat),
                         KeyCode::KeyS => s.apply(Action::ToggleSculpt),
@@ -5508,5 +5649,28 @@ mod cull_model_tests {
         // Each split nets +3 stack entries; the shader splits at most lmax - TILE_LEVEL times, so 3 * levels + 1 <= 128.
         let levels = SHADER_MAX_LEVEL - TILE_LEVEL;
         assert!(3 * levels + 1 <= 128, "stack bound {}", 3 * levels + 1);
+    }
+}
+
+#[cfg(test)]
+mod queue_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn queue_rounds_follow_lmax() {
+        assert_eq!(queue_rounds(0), 1);
+        assert_eq!(queue_rounds(TILE_LEVEL), 1);
+        assert_eq!(queue_rounds(TILE_LEVEL + 3), 4);
+        assert_eq!(queue_rounds(99), QUEUE_ROUNDS_MAX);
+        assert_eq!(QUEUE_ROUNDS_MAX as usize, SHADER_MAX_LEVEL - TILE_LEVEL + 1);
+    }
+
+    #[test]
+    fn queue_bindings_match_the_shader() {
+        let cull = include_str!("cull.wgsl");
+        for b in ["@binding(9) var<storage, read> nodes_in", "@binding(10) var<storage, read_write> nodes_out", "@binding(11) var<storage, read_write> qctl"] {
+            assert!(cull.contains(b), "cull.wgsl lost `{b}`");
+        }
+        assert!(cull.contains("const Q_DISPATCH: u32 = 2u;"), "copy offset 8 bytes in record_cull_queue");
     }
 }
