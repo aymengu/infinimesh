@@ -1518,6 +1518,47 @@ fn next_lod_scale(scale: f32, drawn_quads: f64) -> f32 {
     (scale * f).clamp(1.0, 4096.0)
 }
 
+/// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
+/// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListEntry {
+    pid: u32,
+    edges: [u32; 4],
+    depth: u32,
+    tx: u64,
+    ty: u64,
+}
+
+#[allow(dead_code)]
+fn pack_list_entry(e: &ListEntry) -> [u32; 4] {
+    let (txl, txh) = (e.tx as u32, (e.tx >> 32) as u32);
+    let (tyl, tyh) = (e.ty as u32, (e.ty >> 32) as u32);
+    let x = e.pid | (((txh >> 5) | ((tyh >> 5) << 3)) << 26);
+    let y = e.edges[0]
+        | (e.edges[1] << 4)
+        | (e.edges[2] << 8)
+        | (e.edges[3] << 12)
+        | (e.depth << 16)
+        | ((txh & 31) << 22)
+        | ((tyh & 31) << 27);
+    [x, y, txl, tyl]
+}
+
+#[allow(dead_code)]
+fn unpack_list_entry(v: [u32; 4]) -> ListEntry {
+    let xh = v[0] >> 26;
+    let txh = ((v[1] >> 22) & 31) | ((xh & 7) << 5);
+    let tyh = (v[1] >> 27) | ((xh >> 3) << 5);
+    ListEntry {
+        pid: v[0] & 0x3FF_FFFF,
+        edges: [v[1] & 15, (v[1] >> 4) & 15, (v[1] >> 8) & 15, (v[1] >> 12) & 15],
+        depth: (v[1] >> 16) & 63,
+        tx: v[2] as u64 | ((txh as u64) << 32),
+        ty: v[3] as u64 | ((tyh as u64) << 32),
+    }
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -4785,5 +4826,48 @@ mod lod_scale_tests {
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 3.0) > 12.9);
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 1.5) > 10.0);
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 0.1) < 10.0);
+    }
+}
+
+#[cfg(test)]
+mod list_pack_tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_all_depths() {
+        for depth in 0..=SHADER_MAX_LEVEL as u32 {
+            let top = (1u64 << depth) - 1;
+            for &pid in &[0u32, 1, 0x3FF_FFFF, 123_456] {
+                for &(tx, ty) in &[(0, 0), (top, 0), (0, top), (top, top), (top / 3, top / 5)] {
+                    let e = ListEntry { pid, edges: [0, 5, 10, 15], depth, tx, ty };
+                    assert_eq!(unpack_list_entry(pack_list_entry(&e)), e, "depth {depth}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_parts_round_trip() {
+        let e = ListEntry { pid: 7, edges: [15; 4], depth: 40, tx: (255u64 << 32) | 0xFFFF_FFFF, ty: (170u64 << 32) | 12345 };
+        assert_eq!(unpack_list_entry(pack_list_entry(&e)), e);
+    }
+
+    #[test]
+    fn f32_tile_coordinates_exact_up_to_max_level() {
+        let top = (1u64 << SHADER_MAX_LEVEL) - 1;
+        assert_eq!(top as f32 as u64, top, "2^24-1 must be exact in f32");
+        assert_eq!(((top + 1) as f32) as u64, top + 1);
+    }
+
+    #[test]
+    fn wgsl_sources_keep_the_documented_shifts() {
+        let cull = include_str!("cull.wgsl");
+        let rend = include_str!("shader.wgsl");
+        for t in ["<< 26u", "(d << 16u)", "<< 22u", "<< 27u", "(e1 << 4u)", "(e3 << 12u)"] {
+            assert!(cull.contains(t), "cull.wgsl lost `{t}`");
+        }
+        for t in [">> 26u", ">> 16u) & 63u", ">> 22u) & 31u", ">> 27u", "0x3FFFFFFu"] {
+            assert!(rend.contains(t), "shader.wgsl lost `{t}`");
+        }
     }
 }
