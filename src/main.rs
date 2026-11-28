@@ -2239,6 +2239,55 @@ fn allocate_levels_decay(patches: &[SagePatch], quad_budget: f64, decay: f32) ->
     levels
 }
 
+/// SAGE error model with an irreducible floor: `floor = floor_frac * effective_geom_err` (floor_frac clamped 0..=1, NaN = 0) is
+/// error no refinement removes (e.g. source-data noise); `err = floor + (e - floor) * decay^level`, level capped at `TILE_LEVEL`.
+/// `floor_frac` 0 equals `geom_err_at_level_decay`. Bad `geom_err` gives 0.
+#[allow(dead_code)]
+fn geom_err_with_floor(info: &PatchSelfInfo, level: u32, decay: f32, floor_frac: f32) -> f32 {
+    let e = effective_geom_err(info);
+    if e == 0.0 {
+        return 0.0;
+    }
+    let d = if decay.is_nan() { 0.5 } else { decay.clamp(0.01, 1.0) };
+    let f = if floor_frac.is_nan() { 0.0 } else { floor_frac.clamp(0.0, 1.0) };
+    let floor = f * e;
+    floor + (e - floor) * d.powi(level.min(TILE_LEVEL as u32) as i32)
+}
+
+/// `allocate_levels_decay` on the floored error model, plus a stop rule: a refinement step whose importance-weighted gain is
+/// below `min_gain` is never taken (that patch stops there; NaN `min_gain` counts as 0). With `floor_frac` 0 and `min_gain` 0
+/// the result equals `allocate_levels_decay`. Budget is a hard limit. Deterministic. Not wired.
+#[allow(dead_code)]
+fn allocate_levels_floor(patches: &[SagePatch], quad_budget: f64, decay: f32, floor_frac: f32, min_gain: f32) -> Vec<u32> {
+    let min_gain = if min_gain.is_nan() { 0.0 } else { min_gain };
+    let mut levels = vec![0u32; patches.len()];
+    let mut used = patches.len() as f64;
+    let mut heap = std::collections::BinaryHeap::new();
+    let push = |heap: &mut std::collections::BinaryHeap<RefineStep>, idx: usize, level: u32| {
+        if level < TILE_LEVEL as u32 {
+            let p = &patches[idx];
+            let w = if p.importance.is_finite() { p.importance.max(0.0) } else { 0.0 };
+            let gain = w * (geom_err_with_floor(&p.info, level, decay, floor_frac) - geom_err_with_floor(&p.info, level + 1, decay, floor_frac));
+            let utility = gain as f64 / (level_quads(level + 1) - level_quads(level));
+            if utility > 0.0 && gain >= min_gain {
+                heap.push(RefineStep { utility, idx, level });
+            }
+        }
+    };
+    for i in 0..patches.len() {
+        push(&mut heap, i, 0);
+    }
+    while let Some(s) = heap.pop() {
+        let extra = level_quads(s.level + 1) - level_quads(s.level);
+        if used + extra <= quad_budget {
+            used += extra;
+            levels[s.idx] = s.level + 1;
+            push(&mut heap, s.idx, s.level + 1);
+        }
+    }
+    levels
+}
+
 /// Baseline: classic distance LOD. Level = floor(s - log2(distance)) clamped to 0..=TILE_LEVEL, with one global offset `s`
 /// chosen (bisection) as the largest that still fits `quad_budget`. Uses distance only, ignores importance and error.
 /// Non-finite distance counts as infinitely far (level 0); distance below 1e-6 is clamped to 1e-6.
@@ -9249,6 +9298,64 @@ mod decay_allocator_tests {
         let (fast, slow) = (allocate_levels_decay(&p, 20_000.0, 0.25), allocate_levels_decay(&p, 20_000.0, 0.9));
         let deep = |l: &[u32]| l.iter().cloned().max().unwrap_or(0);
         assert!(deep(&slow) <= deep(&fast), "{} {}", deep(&slow), deep(&fast));
+    }
+}
+
+#[cfg(test)]
+mod floor_allocator_tests {
+    use super::*;
+
+    fn scene(n: usize, seed: u64) -> Vec<SagePatch> {
+        let mut s = seed;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        (0..n)
+            .map(|_| SagePatch {
+                info: PatchSelfInfo { geom_err: 0.05 + 4.0 * r() * r(), disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 },
+                importance: r(),
+                distance: 1.0 + 60.0 * r(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zero_floor_and_zero_min_gain_equal_decay_allocator() {
+        for seed in 1..5 {
+            let p = scene(200, seed);
+            for budget in [300.0, 5_000.0, 400_000.0] {
+                for decay in [0.25, 0.5, 0.9] {
+                    assert_eq!(allocate_levels_floor(&p, budget, decay, 0.0, 0.0), allocate_levels_decay(&p, budget, decay));
+                }
+            }
+        }
+        let i = scene(1, 3)[0].info;
+        for l in 0..8 {
+            assert_eq!(geom_err_with_floor(&i, l, 0.5, 0.0), geom_err_at_level_decay(&i, l, 0.5));
+        }
+    }
+
+    #[test]
+    fn floor_and_min_gain_use_strictly_less_than_a_big_budget() {
+        let p = scene(200, 9);
+        let budget = 50_000_000.0;
+        let plain = levels_quads(&allocate_levels_decay(&p, budget, 0.5));
+        let floored = levels_quads(&allocate_levels_floor(&p, budget, 0.5, 0.3, 0.01));
+        assert!(floored < plain && floored < budget, "{floored} {plain}");
+    }
+
+    #[test]
+    fn budget_respected_and_deterministic_with_bad_inputs() {
+        let p = scene(150, 5);
+        for (f, g) in [(0.0, 0.0), (0.5, 0.02), (1.0, 0.0), (f32::NAN, f32::NAN), (-2.0, -1.0), (9.0, 1e9)] {
+            for budget in [100.0, 3_000.0, 80_000.0] {
+                let a = allocate_levels_floor(&p, budget, 0.5, f, g);
+                assert!(levels_quads(&a) <= budget.max(p.len() as f64) || a.iter().all(|&l| l == 0));
+                assert_eq!(a, allocate_levels_floor(&p, budget, 0.5, f, g));
+            }
+        }
+        assert!(allocate_levels_floor(&p, 1e12, 0.5, 1.0, 0.0).iter().all(|&l| l == 0), "full floor leaves nothing to remove");
     }
 }
 
