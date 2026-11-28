@@ -7,7 +7,7 @@
 > Abandoned drafts of agents that no longer exist: take them over (`next` does) or close them. Delete the file to go back to many agents.
 
 Goal: make infinimesh a fast, precise, editable engine for models with trillions of nominal polygons (GPU-driven procedural subdivision,
-sculpt, Blender live link). Start with `docs/QUICK.md` and run `python3 scripts/factory.py next`; read the rest only when a rule is unclear.
+sculpt). Start with `docs/QUICK.md` and run `python3 scripts/factory.py next`; read the rest only when a rule is unclear.
 `CLAUDE.md` points here. These rules apply to every agent equally.
 
 ## 0. Golden rules (never break these)

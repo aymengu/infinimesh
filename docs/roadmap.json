@@ -1,6 +1,6 @@
 [
- {"key": "modularize", "title": "Split src/main.rs into modules (mechanical, no behaviour change)", "dirs": ["src/"], "note": "first; moves only, PR title 'refactor:' + label no-behaviour-change; order: camera, bounds+patchgrid, mesh build/refine, export, livelink, ui, sculpt, state"},
- {"key": "rename", "title": "Rename mega-poly to infinimesh (crate, window title, add-on, strings)", "dirs": ["src/", "Cargo.toml", "blender/"], "note": "S-size; keep the live-link protocol magic bytes unless both sides change together"},
+ {"key": "modularize", "title": "Split src/main.rs into modules (mechanical, no behaviour change)", "dirs": ["src/"], "note": "first; moves only, PR title 'refactor:' + label no-behaviour-change; order: camera, bounds+patchgrid, mesh build/refine, export, ui, sculpt, state"},
+ {"key": "rename", "title": "Rename mega-poly to infinimesh (crate, window title, strings)", "dirs": ["src/", "Cargo.toml"], "note": "S-size"},
  {"key": "layout-tests", "title": "Pure-function and layout tests (list encoding round trip, Uniforms vs struct U, level math)", "dirs": ["src/", "tests/"], "note": "CI has no GPU: tests are the proof"},
  {"key": "vertex-cost", "title": "Cheaper displacement sampling in the vertex shader", "dirs": ["src/shader.wgsl", "src/brush.wgsl"], "note": "fewer taps, hardware-filtered storage, baked normals; measure drawn quads/ms"},
  {"key": "cull-workqueue", "title": "Culling: node work queue instead of per-thread DFS stack", "dirs": ["src/cull.wgsl"], "note": "multi-pass with indirect dispatch; keep the lists encoding stable"},
@@ -13,6 +13,5 @@
  {"key": "disp-seams", "title": "Verify and fix displacement continuity across patch borders", "dirs": ["src/brush.wgsl", "src/shader.wgsl"], "note": "unverified risk, write a test or a debug view first"},
  {"key": "multidraw", "title": "Collapse the 10 per-level indirect draws", "dirs": ["src/main.rs", "src/shader.wgsl"], "note": "only if the wgpu feature is available; fall back otherwise"},
  {"key": "precision", "title": "Precision at extreme zoom (patch-local coordinates, beyond level 24)", "dirs": ["src/cull.wgsl", "src/common.wgsl", "src/shader.wgsl"], "note": "SHADER_MAX_LEVEL=24 comes from exact f32 tile indices"},
- {"key": "refine-parallel", "title": "Faster base-mesh refinement (parallel or GPU Catmull-Clark)", "dirs": ["src/main.rs"], "note": "refine_mesh is single-threaded and HashMap based"},
- {"key": "live-link", "title": "Blender live link: protocol tests and window sync robustness", "dirs": ["blender/", "src/main.rs"], "note": "keep Python and Rust message formats in one documented place"}
+ {"key": "refine-parallel", "title": "Faster base-mesh refinement (parallel or GPU Catmull-Clark)", "dirs": ["src/main.rs"], "note": "refine_mesh is single-threaded and HashMap based"}
 ]

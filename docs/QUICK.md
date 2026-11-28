@@ -5,7 +5,7 @@
 > Instead, before `ready`: run `factory.py diff`, open the cited files yourself and compare, run `factory.py check`.
 > Still never push to main and never merge red CI. Abandoned drafts of earlier cut-off accounts: take them over (`next` does).
 
-Scope: this repo only (infinimesh: GPU-driven procedural subdivision viewport + sculpt, wgpu/winit, Blender live link).
+Scope: this repo only (infinimesh: GPU-driven procedural subdivision viewport + sculpt, wgpu/winit).
 Not a Blender port. Do not read or copy Blender source. Focus: performance, sculpt mode, precision, editable-detail storage.
 
 ## Start (any Claude, same prompt)
