@@ -547,6 +547,7 @@ struct MeshGpu {
     cpu_pb: Vec<PatchCpu>,
     grid: PatchGrid,
     cbs: wgpu::Buffer,
+    caps: wgpu::Buffer,
     cpu_pos: Vec<Vec3>,
     cpu_nrm: Vec<Vec3>,
     cpu_quads: Vec<[u32; 4]>,
@@ -751,6 +752,11 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
         contents: bytemuck::cast_slice(&cdata),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
+    let caps = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("caps"),
+        contents: bytemuck::cast_slice(&caps::uncapped(pc)),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    });
     let grid = PatchGrid::build(&pb_cpu);
     let bytes = (vdata.len() * 16) as u64
         + mesh.quads.len() as u64 * 16
@@ -758,7 +764,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
         + disp_bytes
         + pc as u64 * 4
         + lists_bytes
-        + pc as u64 * 4;
+        + pc as u64 * 8;
     Ok(MeshGpu {
         verts,
         quads,
@@ -778,6 +784,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
         cpu_pb: pb_cpu,
         grid,
         cbs,
+        caps,
         cpu_pos: mesh.pos.clone(),
         cpu_nrm: mesh.nrm.clone(),
         cpu_quads: mesh.quads.clone(),
@@ -1816,6 +1823,7 @@ fn timed<T>(t: &mut PassTimes, id: PassId, f: impl FnOnce() -> T) -> T {
 }
 
 mod bench;
+mod caps;
 mod gpu_timer;
 
 #[cfg(test)]
@@ -4446,6 +4454,7 @@ impl State {
                 ent(12, cs, sto(false)),
                 ent(13, cs, sto(false)),
                 ent(14, cs, sto(false)),
+                ent(15, cs, sto(true)),
                 ent(
                     7,
                     cs,
@@ -5024,6 +5033,7 @@ impl State {
                 wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: m.caps.as_entire_binding() },
             ],
         }));
         self.cull_bg_b = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5045,6 +5055,7 @@ impl State {
                 wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: m.caps.as_entire_binding() },
             ],
         }));
         self.cull_bg2 = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5066,6 +5077,7 @@ impl State {
                 wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: m.caps.as_entire_binding() },
             ],
         }));
         self.render_bg2 = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {

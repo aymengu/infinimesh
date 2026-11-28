@@ -25,6 +25,12 @@ fn eval_pos_u(pid: u32, uv: vec2<f32>) -> vec3<f32> {
 // Phase 2 output (same layout as `lists` / `args`): tiles of patches that the rebuilt Hi-Z lets through.
 @group(0) @binding(13) var<storage, read_write> lists2: array<vec4<u32>>;
 @group(0) @binding(14) var<storage, read_write> args2: array<atomic<u32>>;
+// Per-patch refinement cap (SAGE budget allocator output). 0xFFFFFFFF = no cap.
+@group(0) @binding(15) var<storage, read> caps: array<u32>;
+
+fn plmax(pid: u32) -> u32 {
+  return min(u32(u.cfg0.x), caps[pid]);
+}
 
 const NL: u32 = 10u;
 const STAT: u32 = 50u;
@@ -195,7 +201,7 @@ fn dfs_emit(pid: u32, second: bool) {
 
   let cap = u32(u.cfg3.x);
   let lt = u32(u.cfg3.y);
-  let lmax = u32(u.cfg0.x);
+  let lmax = plmax(pid);
   let lod_on = u.cfg1.z > 0.5;
   let marg = r - pb.c.w;
 
@@ -367,7 +373,7 @@ fn node_in_frustum(pid: u32, c: array<vec3<f32>, 4>) -> bool {
 fn emit_tile(pid: u32, d: u32, txl: u32, tyl: u32, txh: u32, tyh: u32, n: array<f32, 4>) {
   let cap = u32(u.cfg3.x);
   let lt = u32(u.cfg3.y);
-  let lmax = u32(u.cfg0.x);
+  let lmax = plmax(pid);
   let capl = min(lt, lmax - min(d, lmax));
   let e0 = lv_of(n[0], capl);
   let e1 = lv_of(n[1], capl);
@@ -442,7 +448,7 @@ fn expand(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = node_edges(c);
   let nmax = max(max(n[0], n[1]), max(n[2], n[3]));
   let lt = u32(u.cfg3.y);
-  let lmax = u32(u.cfg0.x);
+  let lmax = plmax(pid);
   let want_split = u.cfg1.z > 0.5 && d + lt < lmax && nmax > exp2(f32(lt));
   if (want_split) {
     let slot = atomicAdd(&qctl[Q_OUT], 4u);
