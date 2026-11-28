@@ -56,4 +56,4 @@ Undo = whole-tile copies into `UNDO_SLOTS=256` slots. Brush patch selection and 
 - `refine_mesh` is CPU HashMap based; stats/pick readbacks use `map_async`.
 - Whole-tile undo, CAS-loop brush writes.
 - Border texels of neighbouring tiles are not guaranteed equal after sculpting (unverified).
-- Crate/strings still say `mega-poly` (old name).
+- (Renamed: crate and strings are now infinimesh.)
