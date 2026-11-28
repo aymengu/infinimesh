@@ -1643,6 +1643,43 @@ fn max_tiles_for(budget: u64, tile_bytes: u64, patch_count: u32) -> u32 {
     ((budget / tile_bytes.max(1)).min(patch_count as u64)).max(1) as u32
 }
 
+/// One quadtree node of the cull traversal: depth and 64-bit integer tile coordinates.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CullNode {
+    d: u32,
+    tx: u64,
+    ty: u64,
+}
+
+/// Packs a node exactly like the DFS stack entries in cull.wgsl: (d, txl, tyl, txh | tyh << 16), high halves are 16 bits.
+#[allow(dead_code)]
+fn pack_node(n: &CullNode) -> [u32; 4] {
+    [n.d, n.tx as u32, n.ty as u32, (((n.tx >> 32) & 0xFFFF) as u32) | ((((n.ty >> 32) & 0xFFFF) as u32) << 16)]
+}
+
+#[allow(dead_code)]
+fn unpack_node(w: [u32; 4]) -> CullNode {
+    CullNode { d: w[0], tx: (w[1] as u64) | (((w[3] & 0xFFFF) as u64) << 32), ty: (w[2] as u64) | (((w[3] >> 16) as u64) << 32) }
+}
+
+/// The four children of a packed node with the same u32 shift/or steps cull.wgsl uses (order: (0,0), (1,0), (0,1), (1,1)).
+#[allow(dead_code)]
+fn node_children_packed(w: [u32; 4]) -> [[u32; 4]; 4] {
+    let (txl, tyl, txh, tyh) = (w[1], w[2], w[3] & 0xFFFF, w[3] >> 16);
+    let (cxl, cyl) = (txl << 1, tyl << 1);
+    let ch = ((txh << 1) | (txl >> 31)) | (((tyh << 1) | (tyl >> 31)) << 16);
+    let cd = w[0] + 1;
+    [[cd, cxl, cyl, ch], [cd, cxl + 1, cyl, ch], [cd, cxl, cyl + 1, ch], [cd, cxl + 1, cyl + 1, ch]]
+}
+
+/// Capacity (in nodes) of one node-queue buffer: 4 children per patch, scaled up slowly with the number of rounds, clamped to [1024, 2^24].
+/// Overflow is not an error: the shader emits the node as a tile instead (see docs/DECISIONS.md, cull node work queue).
+#[allow(dead_code)]
+fn node_queue_capacity(patch_count: u32, rounds: u32) -> u32 {
+    (patch_count as u64 * 4 * (1 + rounds as u64 / 8)).clamp(1024, 1 << 24) as u32
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -5300,5 +5337,62 @@ mod layout_tests {
         assert!(ARGS_U32 >= NL * 5, "args too small for {NL} levels");
         assert!(ARGS_U32 >= STAT_BASE + 6, "args too small for 6 stat counters");
         assert!(STAT_BASE >= NL * 5, "stats overlap draw args");
+    }
+}
+
+#[cfg(test)]
+mod node_queue_tests {
+    use super::*;
+
+    #[test]
+    fn node_pack_roundtrip() {
+        for depth in 0..=SHADER_MAX_LEVEL as u32 {
+            let top = (1u64 << depth) - 1;
+            for &(tx, ty) in &[(0, 0), (top, 0), (0, top), (top, top), (top / 3, top / 5)] {
+                let n = CullNode { d: depth, tx, ty };
+                assert_eq!(unpack_node(pack_node(&n)), n, "depth {depth}");
+            }
+        }
+        let n = CullNode { d: 40, tx: (0xFFFFu64 << 32) | 0xFFFF_FFFF, ty: (0x1234u64 << 32) | 99 };
+        assert_eq!(unpack_node(pack_node(&n)), n);
+    }
+
+    #[test]
+    fn node_children_match_reference() {
+        for depth in 0..SHADER_MAX_LEVEL as u32 {
+            let top = (1u64 << depth) - 1;
+            for &(tx, ty) in &[(0, 0), (top, 0), (0, top), (top, top), (top / 3, top / 5)] {
+                let n = CullNode { d: depth, tx, ty };
+                let kids = node_children_packed(pack_node(&n));
+                for (i, k) in kids.iter().enumerate() {
+                    let want = CullNode { d: depth + 1, tx: tx * 2 + (i as u64 & 1), ty: ty * 2 + (i as u64 >> 1) };
+                    assert_eq!(unpack_node(*k), want, "depth {depth} child {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn node_queue_capacity_monotonic() {
+        let mut last = 0;
+        for pc in [0u32, 1, 100, 10_000, 240_000, 5_000_000, u32::MAX] {
+            let c = node_queue_capacity(pc, 10);
+            assert!(c >= last && (1024..=1 << 24).contains(&c));
+            last = c;
+        }
+        let mut last = 0;
+        for r in 0..=40 {
+            let c = node_queue_capacity(240_000, r);
+            assert!(c >= last);
+            last = c;
+        }
+    }
+
+    #[test]
+    fn wgsl_stack_push_keeps_the_documented_shifts() {
+        let cull = include_str!("cull.wgsl");
+        for t in ["txl << 1u", "(txh << 1u) | (txl >> 31u)", "cxh | (cyh << 16u)", "node.w & 0xFFFFu", "node.w >> 16u"] {
+            assert!(cull.contains(t), "cull.wgsl lost `{t}`");
+        }
     }
 }
