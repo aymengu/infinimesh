@@ -120,23 +120,44 @@ const BENCH_TABLE_LEVEL: u32 = 5;
 /// The bench refines the cage to at least this many quads (the viewer's 200k would make the CPU-only run take minutes).
 pub const BENCH_MIN_PATCHES: usize = 1500;
 
-/// Parsed `--bench model.obj [out.csv]` command line.
+/// Default budget of the bench: quads per cage quad (16 = exactly level 2, see DECISIONS "mode A pop = 0").
+pub const BENCH_BUDGET_PER_QUAD: f64 = 16.0;
+const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD]";
+
+/// Parsed `--bench model.obj [out.csv] [--budget N]` command line.
 #[derive(Debug, PartialEq)]
 pub struct BenchArgs {
     pub model: String,
     pub out: Option<String>,
+    /// Quads per cage quad (finite, >= 1); default `BENCH_BUDGET_PER_QUAD`.
+    pub budget: f64,
 }
 
 /// `args` as given by `std::env::args()` (program name first). None when the command is not `--bench`; Some(Err) when the
-/// model path is missing or there are extra arguments.
+/// model path is missing, `--budget` has no valid value (finite, >= 1) or there are extra arguments.
 pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
     if args.get(1).map(String::as_str) != Some("--bench") {
         return None;
     }
-    Some(match (args.get(2), args.get(3), args.get(4)) {
-        (Some(m), o, None) => Ok(BenchArgs { model: m.clone(), out: o.cloned() }),
-        (None, ..) => Err("usage: infinimesh --bench model.obj [out.csv]".to_string()),
-        _ => Err("too many arguments; usage: infinimesh --bench model.obj [out.csv]".to_string()),
+    let mut budget = BENCH_BUDGET_PER_QUAD;
+    let mut pos: Vec<&String> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--budget" {
+            match args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 1.0) {
+                Some(v) => budget = v,
+                None => return Some(Err(format!("--budget needs a number >= 1; {BENCH_USAGE}"))),
+            }
+            i += 2;
+        } else {
+            pos.push(&args[i]);
+            i += 1;
+        }
+    }
+    Some(match (pos.first(), pos.get(1), pos.get(2)) {
+        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget }),
+        (None, ..) => Err(BENCH_USAGE.to_string()),
+        _ => Err(format!("too many arguments; {BENCH_USAGE}")),
     })
 }
 
@@ -147,6 +168,11 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
 /// well a tessellation level reproduces that surface, not how close it is to the Catmull-Clark limit. `gpu_ms` is never set
 /// (CPU-only run). `cpu_ms` is the allocator wall time and varies between runs; every other column is deterministic.
 pub fn run_bench(mesh: &Mesh, frames: usize) -> String {
+    run_bench_budget(mesh, frames, BENCH_BUDGET_PER_QUAD)
+}
+
+/// `run_bench` with the budget in quads per cage quad (`--budget`); everything else identical.
+pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) -> String {
     if mesh.quads.is_empty() || mesh.pos.is_empty() {
         return bench_report_csv(&[]);
     }
@@ -169,7 +195,7 @@ pub fn run_bench(mesh: &Mesh, frames: usize) -> String {
             measured_level_errors(&p, &n, &|uv| eval_pos_blend_cpu(&p, &n, uv, 0.75), BENCH_TABLE_LEVEL)
         })
         .collect();
-    let cfg = SageRunConfig { budget: mesh.quads.len() as f64 * 16.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
+    let cfg = SageRunConfig { budget: mesh.quads.len() as f64 * quads_per_cage_quad, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
     let mut all: Vec<SageFrameMetrics> = Vec::new();
     for mode in SageMode::ALL {
         all.extend(run_sage_path(mode, &patch_frames, &tabs, &cfg));
@@ -341,8 +367,12 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_bench_args(&a(&["x"])), None);
         assert_eq!(parse_bench_args(&a(&["x", "m.obj"])), None);
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None })));
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()) })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0 })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0 })));
+        let b = parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "24", "o.csv"])).unwrap().unwrap();
+        assert_eq!((b.budget, b.out.as_deref()), (24.0, Some("o.csv")));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget"])), Some(Err(_))));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "0.5"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "a", "b", "c"])), Some(Err(_))));
     }
@@ -380,5 +410,16 @@ mod tests {
             let lv = crate::distance_lod_levels(f, m.quads.len() as f64 * 16.0);
             assert!(lv.iter().all(|&l| l == 2), "levels {:?}", (lv.iter().min(), lv.iter().max()));
         }
+    }
+
+    #[test]
+    fn budget_24_makes_mode_a_vary() {
+        let h = 0.5f32;
+        let c: [Vec3; 8] = [Vec3::new(-h, -h, -h), Vec3::new(h, -h, -h), Vec3::new(h, h, -h), Vec3::new(-h, h, -h), Vec3::new(-h, -h, h), Vec3::new(h, -h, h), Vec3::new(h, h, h), Vec3::new(-h, h, h)];
+        let quads = vec![[0u32, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [3, 0, 4, 7]];
+        let m = crate::refine_mesh_to(Mesh { pos: c.to_vec(), nrm: c.iter().map(|p| p.normalize()).collect(), quads }, BENCH_MIN_PATCHES);
+        let pop_a = |csv: &str| -> f64 { csv.lines().filter(|l| l.starts_with("A,") && !l.starts_with("A,mean") && !l.starts_with("A,p95")).filter_map(|l| l.split(',').nth(4)?.parse::<f64>().ok()).sum() };
+        assert_eq!(pop_a(&run_bench_budget(&m, 20, 16.0)), 0.0);
+        assert!(pop_a(&run_bench_budget(&m, 20, 24.0)) > 0.0);
     }
 }
