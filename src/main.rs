@@ -1859,6 +1859,32 @@ fn disp_sample_cpu(texels: &[f32], d: u32, sc: f32, uv: (f32, f32)) -> f32 {
     cr4_cpu(row(y0 - 1), row(y0), row(y0 + 1), row(y0 + 2), ty) * sc
 }
 
+/// Texel (x, y) of the i-th texel (0..=d) along tile edge `edge` of a (d+1)^2 tile. Edge order follows the `eval_pos` corners:
+/// 0 = v=0 (x = i, y = 0), 1 = u=1 (x = d, y = i), 2 = v=1 (x = i, y = d), 3 = u=0 (x = 0, y = i). None for edge > 3 or i > d.
+#[allow(dead_code)]
+fn edge_texel(d: u32, edge: u32, i: u32) -> Option<(u32, u32)> {
+    if i > d {
+        return None;
+    }
+    match edge {
+        0 => Some((i, 0)),
+        1 => Some((d, i)),
+        2 => Some((i, d)),
+        3 => Some((0, i)),
+        _ => None,
+    }
+}
+
+/// Index along the neighbour's edge for index `i` along ours: the same index when both patches run the shared edge in the same
+/// direction, `d - i` when reversed. An involution. Out of range i returns None.
+#[allow(dead_code)]
+fn neighbour_index(i: u32, d: u32, reversed: bool) -> Option<u32> {
+    if i > d {
+        return None;
+    }
+    Some(if reversed { d - i } else { i })
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7300,5 +7326,54 @@ mod disp_sample_cpu_tests {
         assert!((disp_sample_cpu(&t, d, 1.0, (1.0, 0.25)) - 1.0).abs() < 1e-5);
         assert_eq!(disp_sample_cpu(&t, 0, 1.0, (0.5, 0.5)), 0.0);
         assert_eq!(disp_sample_cpu(&t[..10], d, 1.0, (0.5, 0.5)), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod edge_texel_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn four_edges_cover_the_border_exactly() {
+        for d in [1u32, 2, 8, 256] {
+            let mut set = HashSet::new();
+            for e in 0..4 {
+                for i in 0..=d {
+                    let (x, y) = edge_texel(d, e, i).unwrap();
+                    assert!(x == 0 || y == 0 || x == d || y == d);
+                    set.insert((x, y));
+                }
+            }
+            assert_eq!(set.len() as u32, 4 * d, "d {d}");
+        }
+    }
+
+    #[test]
+    fn corners_are_shared_by_adjacent_edges() {
+        let d = 8;
+        assert_eq!(edge_texel(d, 0, d), edge_texel(d, 1, 0));
+        assert_eq!(edge_texel(d, 1, d), edge_texel(d, 2, d));
+        assert_eq!(edge_texel(d, 2, 0), edge_texel(d, 3, d));
+        assert_eq!(edge_texel(d, 3, 0), edge_texel(d, 0, 0));
+    }
+
+    #[test]
+    fn reversal_is_an_involution_and_maps_ends_to_ends() {
+        let d = 8;
+        for i in 0..=d {
+            assert_eq!(neighbour_index(i, d, false), Some(i));
+            let j = neighbour_index(i, d, true).unwrap();
+            assert_eq!(neighbour_index(j, d, true), Some(i));
+        }
+        assert_eq!(neighbour_index(0, d, true), Some(d));
+        assert_eq!(neighbour_index(d, d, true), Some(0));
+    }
+
+    #[test]
+    fn out_of_range_is_none() {
+        assert_eq!(edge_texel(8, 4, 0), None);
+        assert_eq!(edge_texel(8, 0, 9), None);
+        assert_eq!(neighbour_index(9, 8, false), None);
     }
 }
