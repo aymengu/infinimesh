@@ -7,13 +7,12 @@ pieces of which patch are worth drawing and generates their vertices procedurall
 ## Files
 | File | Role |
 | --- | --- |
-| `src/main.rs` | everything on the CPU: mesh build/refine (`refine_mesh`, Catmull-Clark), upload (`upload_mesh`), `PatchGrid` (CPU spatial grid for picking/brush), camera (f64 distance, `rebase`), sculpt/undo bookkeeping, UI, export (OBJ/FBX/.mpz), Blender live link, render loop (`State::render`) |
+| `src/main.rs` | everything on the CPU: mesh build/refine (`refine_mesh`, Catmull-Clark), upload (`upload_mesh`), `PatchGrid` (CPU spatial grid for picking/brush), camera (f64 distance, `rebase`), sculpt/undo bookkeeping, UI, export (OBJ/FBX/.mpz), render loop (`State::render`) |
 | `src/common.wgsl` | prepended to render/cull/brush shaders: `struct U` (uniforms), `eval_pos` / `eval_nrm` (patch surface at uv), `patch_s` |
 | `src/cull.wgsl` | compute: `reset`, `cull` (1 thread per patch: culling + quadtree LOD + emit tiles into `lists`) |
 | `src/shader.wgsl` | render: `vs` rebuilds each vertex from (patch, tile coords, vertex index), adds displacement; `fs` shading |
 | `src/brush.wgsl` | compute: sculpt brush writes f16 displacement texels (atomic CAS on packed pairs) |
 | `src/hiz.wgsl` | compute: depth -> Hi-Z mip chain (min, reverse-Z) for next frame's occlusion test |
-| `blender/mega_poly_link.py` | Blender add-on: Blender edits a <=1M-poly window, the engine is the backend (TCP, messages like `MPWD`) |
 
 ## Per-frame pipeline (State::render)
 1. Write `Uniforms` (Rust struct == WGSL `struct U`, same field order). `cfg0..cfg3` are packed knobs:
