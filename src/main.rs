@@ -240,7 +240,17 @@ fn refine_mesh(m: Mesh) -> Mesh {
 }
 
 /// Catmull-Clark steps until the mesh has at least `min_quads` quads (`refine_mesh` with an explicit target).
+/// Uses the deterministic, parallel `refine_once_det`; the old HashMap version survives as `refine_mesh_to_ref` (tests).
 fn refine_mesh_to(mut m: Mesh, min_quads: usize) -> Mesh {
+    while m.quads.len() < min_quads {
+        m = refine_once_det(&m);
+    }
+    m
+}
+
+/// Reference implementation (HashMap edge tables, serial, non-deterministic vertex order). Tests only.
+#[cfg(test)]
+fn refine_mesh_to_ref(mut m: Mesh, min_quads: usize) -> Mesh {
     while m.quads.len() < min_quads {
         let nv = m.pos.len();
         let old = std::mem::take(&mut m.quads);
@@ -10886,7 +10896,7 @@ mod refine_once_det_tests {
         for bump in [false, true] {
             let m = cube(bump);
             let det = refine_once_det(&m);
-            let refm = refine_mesh_to(cube(bump), 7); // exactly one step: 6 -> 24 quads
+            let refm = refine_mesh_to_ref(cube(bump), 7); // exactly one step: 6 -> 24 quads
             assert_eq!((det.quads.len(), det.pos.len()), (refm.quads.len(), refm.pos.len()));
             let (a, b) = (keyed(&det), keyed(&refm));
             for (x, y) in a.iter().zip(b.iter()) {
@@ -10937,5 +10947,37 @@ mod refine_once_par_tests {
                 assert_eq!(par_collect(n, nth, 0, |i| i * 3), (0..n).map(|i| i * 3).collect::<Vec<_>>());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod refine_switch_tests {
+    use super::*;
+
+    fn cube() -> Mesh {
+        let pos: Vec<Vec3> = (0..8).map(|i| Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 })).collect();
+        let nrm = pos.iter().map(|p| p.normalize()).collect();
+        Mesh { pos, nrm, quads: vec![[0, 1, 3, 2], [4, 6, 7, 5], [0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6]] }
+    }
+
+    #[test]
+    fn refine_mesh_to_matches_reference_counts_and_bounds() {
+        let (a, b) = (refine_mesh_to(cube(), 1000), refine_mesh_to_ref(cube(), 1000));
+        assert_eq!((a.quads.len(), a.pos.len()), (b.quads.len(), b.pos.len()));
+        let ext = |m: &Mesh| m.pos.iter().fold(Vec3::ZERO, |e, p| e.max(p.abs()));
+        assert!((ext(&a) - ext(&b)).length() < 1e-4);
+        assert!(a.quads.iter().all(|q| q.iter().all(|&i| (i as usize) < a.pos.len())));
+    }
+
+    /// Timing (not run by default): `cargo test --release refine_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn refine_timing_old_vs_new() {
+        let t0 = std::time::Instant::now();
+        let old = refine_mesh_to_ref(cube(), 200_000);
+        let t1 = std::time::Instant::now();
+        let new = refine_mesh_to(cube(), 200_000);
+        let t2 = std::time::Instant::now();
+        eprintln!("quads {} / {}: old {:?}, new {:?}", old.quads.len(), new.quads.len(), t1 - t0, t2 - t1);
     }
 }
