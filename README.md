@@ -19,7 +19,8 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
   (`src/gpu_timer.rs`: 3-slot readback ring, never waits; HUD row `gpu cull .. draw .. ms`, `gpu n/a` when the adapter lacks `TIMESTAMP_QUERY`).
   With the "Budget controller v2" toggle (key K) the measured GPU time steers the LOD scale (8 ms target).
 - **Benchmark path (in progress):** `src/bench.rs` provides a deterministic closed camera orbit so all modes see identical conditions.
-  Still to come: frames from the path, CSV report, headless `--bench`, live mode switch.
+  `bench_report_csv` writes the per-frame metrics plus per-mode mean and p95 rows with a fixed column order (`gpu_ms` empty when unmeasured).
+  Still to come: frames from the path, headless `--bench`, live mode switch.
 
 ## Deviations / honest limits
 Detail finer than the 256x256 displacement tile of an edited patch is interpolated, and the patch surface is an approximation of the subdivision limit surface (see `docs/ARCHITECTURE.md`, known weak points).

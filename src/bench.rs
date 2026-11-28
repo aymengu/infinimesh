@@ -2,6 +2,7 @@
 //! Everything here is pure and deterministic (no RNG, no clock) so two runs see identical conditions.
 #![allow(dead_code)]
 
+use super::{SageFrameMetrics, SageMode};
 use glam::Vec3;
 
 /// One camera of the bench path: looks from `eye` at `target`.
@@ -29,6 +30,73 @@ pub fn bench_camera_path(frames: usize, radius: f32, center: Vec3) -> Vec<BenchC
         return Vec::new();
     }
     (0..frames).map(|i| bench_cam_at(i as f32 / frames as f32, radius, center)).collect()
+}
+
+/// Column header of `bench_report_csv`.
+pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms";
+
+fn cell(v: f64, prec: usize) -> String {
+    if v.is_finite() { format!("{v:.prec$}") } else { String::new() }
+}
+
+/// Nearest-rank percentile (q in 0..=1) of the finite values; None when there are none.
+fn percentile(v: &[f64], q: f64) -> Option<f64> {
+    let mut s: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    if s.is_empty() {
+        return None;
+    }
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let rank = ((q * s.len() as f64).ceil() as usize).clamp(1, s.len());
+    Some(s[rank - 1])
+}
+
+fn mean(v: &[f64]) -> Option<f64> {
+    let f: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).collect();
+    if f.is_empty() { None } else { Some(f.iter().sum::<f64>() / f.len() as f64) }
+}
+
+/// CSV of a bench run: `REPORT_HEADER`, one row per frame (in input order), then for each mode of `SageMode::ALL` that has
+/// frames a `mean` and a `p95` (nearest rank) row in the frame column. `gpu_ms` is empty when not measured (None); non-finite
+/// values are empty. Fixed column order and precision, so two runs on the same path diff cleanly. Empty input gives the header only.
+pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
+    let mut out = String::from(REPORT_HEADER);
+    out.push('\n');
+    for r in m {
+        out += &format!(
+            "{},{},{},{},{},{},{},{}\n",
+            r.mode.key(),
+            r.frame,
+            cell(r.quads, 0),
+            cell(r.weighted_error, 6),
+            cell(r.pop as f64, 6),
+            cell(r.cache_hit as f64, 4),
+            cell(r.cpu_ms, 4),
+            r.gpu_ms.map(|g| cell(g, 4)).unwrap_or_default()
+        );
+    }
+    for mode in SageMode::ALL {
+        let rows: Vec<&SageFrameMetrics> = m.iter().filter(|r| r.mode == mode).collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let cols: [(Vec<f64>, usize); 6] = [
+            (rows.iter().map(|r| r.quads).collect(), 0),
+            (rows.iter().map(|r| r.weighted_error).collect(), 6),
+            (rows.iter().map(|r| r.pop as f64).collect(), 6),
+            (rows.iter().map(|r| r.cache_hit as f64).collect(), 4),
+            (rows.iter().map(|r| r.cpu_ms).collect(), 4),
+            (rows.iter().filter_map(|r| r.gpu_ms).collect(), 4),
+        ];
+        for (name, f) in [("mean", mean as fn(&[f64]) -> Option<f64>), ("p95", |v: &[f64]| percentile(v, 0.95))] {
+            out += &format!("{},{}", mode.key(), name);
+            for (v, prec) in &cols {
+                out.push(',');
+                out += &f(v).map(|x| cell(x, *prec)).unwrap_or_default();
+            }
+            out.push('\n');
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -61,5 +129,21 @@ mod tests {
             assert!(bench_camera_path(10, r, Vec3::ZERO).is_empty());
         }
         assert!(bench_camera_path(10, 1.0, Vec3::new(f32::NAN, 0.0, 0.0)).is_empty());
+    }
+
+    #[test]
+    fn bench_report_csv_exact() {
+        assert_eq!(bench_report_csv(&[]), format!("{REPORT_HEADER}\n"));
+        let mk = |frame, quads, we, pop, ch, cpu, gpu| SageFrameMetrics { mode: SageMode::Original, frame, quads, weighted_error: we, pop, cache_hit: ch, cpu_ms: cpu, gpu_ms: gpu };
+        let m = [mk(0, 100.0, 1.5, 0.0, 1.0, 2.0, None), mk(1, 200.0, 0.5, 0.25, 0.5, 4.0, Some(1.0))];
+        let want = format!(
+            "{REPORT_HEADER}\nA,0,100,1.500000,0.000000,1.0000,2.0000,\nA,1,200,0.500000,0.250000,0.5000,4.0000,1.0000\nA,mean,150,1.000000,0.125000,0.7500,3.0000,1.0000\nA,p95,200,1.500000,0.250000,1.0000,4.0000,1.0000\n"
+        );
+        assert_eq!(bench_report_csv(&m), want);
+        // non-finite is empty, no gpu measurement gives empty gpu summary
+        let bad = [mk(0, 1.0, f64::NAN, 0.0, 1.0, 1.0, None)];
+        let csv = bench_report_csv(&bad);
+        assert!(csv.contains("A,0,1,,0.000000,1.0000,1.0000,\n"), "{csv}");
+        assert!(csv.contains("A,mean,1,,0.000000,1.0000,1.0000,\n"), "{csv}");
     }
 }
