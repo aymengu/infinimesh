@@ -1,0 +1,18 @@
+[
+ {"key": "modularize", "title": "Split src/main.rs into modules (mechanical, no behaviour change)", "dirs": ["src/"], "note": "first; moves only, PR title 'refactor:' + label no-behaviour-change; order: camera, bounds+patchgrid, mesh build/refine, export, livelink, ui, sculpt, state"},
+ {"key": "rename", "title": "Rename mega-poly to infinimesh (crate, window title, add-on, strings)", "dirs": ["src/", "Cargo.toml", "blender/"], "note": "S-size; keep the live-link protocol magic bytes unless both sides change together"},
+ {"key": "layout-tests", "title": "Pure-function and layout tests (list encoding round trip, Uniforms vs struct U, level math)", "dirs": ["src/", "tests/"], "note": "CI has no GPU: tests are the proof"},
+ {"key": "vertex-cost", "title": "Cheaper displacement sampling in the vertex shader", "dirs": ["src/shader.wgsl", "src/brush.wgsl"], "note": "fewer taps, hardware-filtered storage, baked normals; measure drawn quads/ms"},
+ {"key": "cull-workqueue", "title": "Culling: node work queue instead of per-thread DFS stack", "dirs": ["src/cull.wgsl"], "note": "multi-pass with indirect dispatch; keep the lists encoding stable"},
+ {"key": "two-phase-occlusion", "title": "Two-phase Hi-Z occlusion (re-test after rebuild)", "dirs": ["src/cull.wgsl", "src/hiz.wgsl"], "note": "removes popping on fast camera moves"},
+ {"key": "sparse-displacement", "title": "Sparse hierarchical displacement storage (page table, variable resolution, eviction)", "dirs": ["src/main.rs", "src/brush.wgsl", "src/shader.wgsl"], "note": "biggest limit on how much can be edited; plan in small steps"},
+ {"key": "gpu-picking", "title": "GPU patch-id/uv pick buffer for sculpt and picking", "dirs": ["src/main.rs", "src/shader.wgsl"], "note": "picks the displaced surface instead of the cage"},
+ {"key": "undo-delta", "title": "Incremental undo (stroke journal) instead of whole-tile slots", "dirs": ["src/main.rs", "src/brush.wgsl"], "note": "UNDO_SLOTS=256 whole-tile copies run out fast"},
+ {"key": "micro-raster", "title": "Compute rasteriser for pixel-sized quads (visibility buffer)", "dirs": ["src/shader.wgsl", "src/cull.wgsl"], "note": "research first, keep behind a toggle"},
+ {"key": "limit-surface", "title": "Exact subdivision (limit surface) evaluation", "dirs": ["src/common.wgsl", "src/main.rs"], "note": "replaces the blended bilinear/tangent patch; must stay crack-free on shared edges"},
+ {"key": "disp-seams", "title": "Verify and fix displacement continuity across patch borders", "dirs": ["src/brush.wgsl", "src/shader.wgsl"], "note": "unverified risk, write a test or a debug view first"},
+ {"key": "multidraw", "title": "Collapse the 10 per-level indirect draws", "dirs": ["src/main.rs", "src/shader.wgsl"], "note": "only if the wgpu feature is available; fall back otherwise"},
+ {"key": "precision", "title": "Precision at extreme zoom (patch-local coordinates, beyond level 24)", "dirs": ["src/cull.wgsl", "src/common.wgsl", "src/shader.wgsl"], "note": "SHADER_MAX_LEVEL=24 comes from exact f32 tile indices"},
+ {"key": "refine-parallel", "title": "Faster base-mesh refinement (parallel or GPU Catmull-Clark)", "dirs": ["src/main.rs"], "note": "refine_mesh is single-threaded and HashMap based"},
+ {"key": "live-link", "title": "Blender live link: protocol tests and window sync robustness", "dirs": ["blender/", "src/main.rs"], "note": "keep Python and Rust message formats in one documented place"}
+]
