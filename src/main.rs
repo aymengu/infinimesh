@@ -1551,6 +1551,19 @@ fn next_lod_scale(scale: f32, drawn_quads: f64) -> f32 {
     (scale * f).clamp(1.0, 4096.0)
 }
 
+/// Screen-space geometric error (px) of a tile drawn at `level` (2^level segments per edge of `edge_px` px) against the
+/// finest level `lmax`, which is the reference surface. Chord sagitta model: segment = edge_px / 2^level, error = curv * segment^2 / 8
+/// with `curv` the curvature in 1/px (0 = flat). Quadratic, so it drops by 4 per level step; exactly 0 at `level >= lmax`.
+/// Pure model for the joint error/stability/cost budget; not wired.
+#[allow(dead_code)]
+fn tile_error_px(edge_px: f32, level: u32, lmax: u32, curv: f32) -> f32 {
+    if level >= lmax || !(edge_px > 0.0) || !(curv > 0.0) {
+        return 0.0;
+    }
+    let seg = edge_px / (2.0f32).powi(level.min(30) as i32);
+    curv * seg * seg * 0.125
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -5538,6 +5551,48 @@ mod lod_scale_tests {
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 3.0) > 12.9);
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 1.5) > 10.0);
         assert!(next_lod_scale(10.0, QUAD_BUDGET * 0.1) < 10.0);
+    }
+}
+
+#[cfg(test)]
+mod tile_error_tests {
+    use super::*;
+
+    #[test]
+    fn error_quarters_per_level_step() {
+        for l in 0..10 {
+            let a = tile_error_px(1024.0, l, 24, 0.01);
+            let b = tile_error_px(1024.0, l + 1, 24, 0.01);
+            assert!(a > 0.0 && ((b / a) - 0.25).abs() < 1e-5, "level {l}: {a} {b}");
+        }
+    }
+
+    #[test]
+    fn zero_at_finest_flat_or_degenerate() {
+        assert_eq!(tile_error_px(512.0, 24, 24, 0.5), 0.0);
+        assert_eq!(tile_error_px(512.0, 30, 24, 0.5), 0.0);
+        assert_eq!(tile_error_px(512.0, 3, 24, 0.0), 0.0);
+        assert_eq!(tile_error_px(0.0, 3, 24, 0.5), 0.0);
+        assert_eq!(tile_error_px(f32::NAN, 3, 24, 0.5), 0.0);
+    }
+
+    #[test]
+    fn monotone_in_edge_length_and_curvature() {
+        let mut prev = 0.0;
+        for e in [1.0f32, 4.0, 16.0, 64.0, 256.0] {
+            let v = tile_error_px(e, 2, 24, 0.02);
+            assert!(v > prev);
+            prev = v;
+        }
+        assert!(tile_error_px(64.0, 2, 24, 0.04) > tile_error_px(64.0, 2, 24, 0.02));
+    }
+
+    #[test]
+    fn matches_lod_choice_scale() {
+        // lv_of picks ceil(log2(edge/target)): the chosen level keeps segments <= target px, so error <= curv * target^2 / 8.
+        let (edge, target, curv) = (300.0f32, 4.0f32, 0.01f32);
+        let l = (edge / target).log2().ceil() as u32;
+        assert!(tile_error_px(edge, l, 24, curv) <= curv * target * target * 0.125 + 1e-6);
     }
 }
 
