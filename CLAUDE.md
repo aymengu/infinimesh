@@ -1,0 +1,1 @@
+Read `docs/QUICK.md` only, then run `python3 scripts/factory.py next` and do what it says, in a loop. Full rules (only if unclear): `AGENTS.md`, `docs/FAILSAFE.md`. Engine overview: `docs/ARCHITECTURE.md`.
