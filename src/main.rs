@@ -1838,6 +1838,33 @@ impl DirtyBlocks {
     }
 }
 
+/// Word spans (offset, count) of a tile's packed f16-pair layout (texel idx = y * (d+1) + x, two texels per u32, even stride as in
+/// `tile_bytes`) that cover every texel row of every dirty block. Sorted, merged, never beyond the tile. Not wired.
+#[allow(dead_code)]
+fn dirty_word_spans(b: &DirtyBlocks) -> Vec<(u32, u32)> {
+    let s = b.d + 1;
+    let tile_words = ((s * s + 1) & !1) / 2;
+    let mut v: Vec<(u32, u32)> = Vec::new();
+    for (bx, by) in b.iter() {
+        let xs = bx * DIRTY_BLOCK;
+        let xe = (xs + DIRTY_BLOCK - 1).min(b.d);
+        for y in by * DIRTY_BLOCK..=((by + 1) * DIRTY_BLOCK - 1).min(b.d) {
+            let w0 = (y * s + xs) / 2;
+            let w1 = ((y * s + xe) / 2).min(tile_words - 1);
+            v.push((w0, w1 - w0 + 1));
+        }
+    }
+    v.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (o, n) in v {
+        match out.last_mut() {
+            Some(l) if o <= l.0 + l.1 => l.1 = l.1.max(o + n - l.0),
+            _ => out.push((o, n)),
+        }
+    }
+    out
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -6203,6 +6230,43 @@ mod queue_wiring_tests {
         let mut d = DirtyBlocks::new(15);
         d.mark_rect(0, 0, 15, 15);
         assert_eq!((d.n, d.count()), (1, 1));
+    }
+
+    #[test]
+    fn dirty_word_spans_cover_dirty_texels_inside_the_tile() {
+        let d = 40u32;
+        let s = d + 1;
+        let tile_words = ((s * s + 1) & !1) / 2;
+        assert!(dirty_word_spans(&DirtyBlocks::new(d)).is_empty());
+        let mut b = DirtyBlocks::new(d);
+        b.mark_rect(17, 3, 20, 5);
+        b.mark_rect(d, d, d, d);
+        let spans = dirty_word_spans(&b);
+        let covered = |w: u32| spans.iter().any(|&(o, n)| w >= o && w < o + n);
+        for (bx, by) in b.iter() {
+            for y in by * DIRTY_BLOCK..=((by + 1) * DIRTY_BLOCK - 1).min(d) {
+                for x in bx * DIRTY_BLOCK..=((bx + 1) * DIRTY_BLOCK - 1).min(d) {
+                    assert!(covered((y * s + x) / 2), "texel ({x},{y})");
+                }
+            }
+        }
+        assert!(spans.iter().all(|&(o, n)| n > 0 && o + n <= tile_words), "spans stay in the tile");
+        assert!(spans.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "sorted and merged");
+        let total: u32 = spans.iter().map(|x| x.1).sum();
+        assert!(total <= tile_words);
+        let mut all = DirtyBlocks::new(d);
+        all.mark_rect(0, 0, d, d);
+        assert_eq!(dirty_word_spans(&all), vec![(0, tile_words)], "everything dirty merges to the whole tile");
+    }
+
+    #[test]
+    fn dirty_word_spans_handle_odd_start_alignment() {
+        let d = 32u32; // stride 33 is odd, so odd rows start on the second half of a word
+        let mut b = DirtyBlocks::new(d);
+        b.mark_rect(0, 1, 0, 1);
+        let spans = dirty_word_spans(&b);
+        let first = 33 / 2;
+        assert!(spans.iter().any(|&(o, n)| o <= first && first < o + n), "word holding texel (0,1) is covered");
     }
 
     #[test]
