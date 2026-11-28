@@ -1800,6 +1800,41 @@ fn best_blend(p: &[Vec3; 4], n: &[Vec3; 4], grid: usize, reference: &dyn Fn((f32
     best
 }
 
+/// Weights and budgets of `joint_score`. `err_budget_px` is the visual-quality budget (largest tolerated geometric error in
+/// px); `gpu_ms_budget` 0 turns the GPU-time term and its feasibility test off.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct JointWeights {
+    err_budget_px: f32,
+    gpu_ms_budget: f32,
+    w_err: f32,
+    w_pop: f32,
+    w_gpu: f32,
+}
+
+#[allow(dead_code)]
+impl JointWeights {
+    const DEFAULT: JointWeights = JointWeights { err_budget_px: 0.5, gpu_ms_budget: 0.0, w_err: 1.0, w_pop: 0.01, w_gpu: 1.0 };
+}
+
+/// One scalar for a frame (lower is better) and whether it is feasible: score = w_err * err / budget + w_pop * pop +
+/// w_gpu * gpu_ms / gpu budget. Feasible means err <= err_budget_px and, when a GPU budget is set, gpu_ms <= budget.
+/// Negative inputs count as 0; any non-finite input gives (INFINITY, false). Pure, not wired.
+#[allow(dead_code)]
+fn joint_score(geom_err_px: f32, pop_score: f32, gpu_ms: f32, w: &JointWeights) -> (f32, bool) {
+    if !(geom_err_px.is_finite() && pop_score.is_finite() && gpu_ms.is_finite() && w.err_budget_px > 0.0) {
+        return (f32::INFINITY, false);
+    }
+    let (e, p, g) = (geom_err_px.max(0.0), pop_score.max(0.0), gpu_ms.max(0.0));
+    let mut score = w.w_err * e / w.err_budget_px + w.w_pop * p;
+    let mut ok = e <= w.err_budget_px;
+    if w.gpu_ms_budget > 0.0 {
+        score += w.w_gpu * g / w.gpu_ms_budget;
+        ok &= g <= w.gpu_ms_budget;
+    }
+    (score, ok)
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7141,5 +7176,61 @@ mod best_blend_tests {
     fn degenerate_input_returns_default() {
         let z = [Vec3::ZERO; 4];
         assert_eq!(best_blend(&z, &z, 4, &|_| Vec3::NAN), 0.75);
+    }
+}
+
+#[cfg(test)]
+mod joint_score_tests {
+    use super::*;
+
+    const W: JointWeights = JointWeights::DEFAULT;
+
+    #[test]
+    fn feasibility_follows_the_budgets() {
+        assert!(joint_score(0.5, 0.0, 99.0, &W).1);
+        assert!(!joint_score(0.51, 0.0, 0.0, &W).1);
+        let w = JointWeights { gpu_ms_budget: 8.0, ..W };
+        assert!(joint_score(0.1, 0.0, 8.0, &w).1);
+        assert!(!joint_score(0.1, 0.0, 8.1, &w).1);
+    }
+
+    #[test]
+    fn score_grows_with_each_term_and_bad_input_is_infeasible() {
+        let w = JointWeights { gpu_ms_budget: 8.0, ..W };
+        let base = joint_score(0.2, 10.0, 4.0, &w).0;
+        assert!(joint_score(0.3, 10.0, 4.0, &w).0 > base);
+        assert!(joint_score(0.2, 20.0, 4.0, &w).0 > base);
+        assert!(joint_score(0.2, 10.0, 6.0, &w).0 > base);
+        assert_eq!(joint_score(f32::NAN, 0.0, 0.0, &W), (f32::INFINITY, false));
+        assert_eq!(joint_score(0.1, 0.0, 0.0, &JointWeights { err_budget_px: 0.0, ..W }), (f32::INFINITY, false));
+    }
+
+    /// Simulated slow camera dolly: the nominal quad load drifts by 1% per frame for 300 frames (x19). Geometric error in px
+    /// grows linearly with the LOD scale (coarser = worse), the pop proxy is |ln(scale ratio)| per frame, as in the HUD.
+    /// Returns (feasible per frame after a 60 frame warm-up, pop sum over the same frames, number of frames with a scale change).
+    fn run(v2: bool) -> (Vec<bool>, f32, usize) {
+        let (mut s, mut pop_sum, mut feas, mut changes) = (1.0f32, 0.0f32, Vec::new(), 0usize);
+        for f in 0..300 {
+            let base = 3.0e7f64 * 1.01f64.powi(f);
+            let q = base / (s as f64 * s as f64);
+            let n = if v2 { next_lod_scale_v2(s, q, 0.0, &BudgetParams::DEFAULT) } else { next_lod_scale(s, q) };
+            let pop = (n / s).ln().abs();
+            if f >= 60 {
+                feas.push(joint_score(0.02 * n, pop, 0.0, &W).1);
+                pop_sum += pop;
+                changes += (n != s) as usize;
+            }
+            s = n;
+        }
+        (feas, pop_sum, changes)
+    }
+
+    #[test]
+    fn v2_is_feasible_on_the_trace_and_pops_no_more_than_v1() {
+        let (f2, p2, c2) = run(true);
+        let (_f1, p1, c1) = run(false);
+        assert!(f2.iter().all(|&b| b), "v2 infeasible");
+        assert!(p1 > 0.0, "trace too easy: v1 never moves");
+        assert!(p2 <= p1 + 1e-3, "pop proxy v2 {p2} v1 {p1}");
     }
 }
