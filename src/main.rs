@@ -1638,6 +1638,45 @@ fn micro_raster_wins(avg_quad_px: f32, quads: f64, m: &RasterCostModel) -> bool 
     cs < hw
 }
 
+/// Parameters of `next_lod_scale_v2`. `gpu_ms_budget` 0 turns the GPU-time term off.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct BudgetParams {
+    quad_budget: f64,
+    gpu_ms_budget: f32,
+    /// Largest scale factor per frame when coarsening (> 1) and smallest when refining (< 1): the frame-to-frame rate limit.
+    max_coarsen: f32,
+    max_refine: f32,
+    /// Load ratios in [1 - deadband, 1] leave the scale unchanged.
+    deadband: f32,
+}
+
+#[allow(dead_code)]
+impl BudgetParams {
+    const DEFAULT: BudgetParams = BudgetParams { quad_budget: QUAD_BUDGET, gpu_ms_budget: 0.0, max_coarsen: 1.5, max_refine: 0.92, deadband: 0.2 };
+}
+
+/// Budget controller v2. Drawn quads fall as 1/scale^2, so the exact correction for a load ratio r = max(quads / budget,
+/// gpu_ms / gpu_budget) is sqrt(r / centre), centre = the middle of the deadband. The factor is rate limited per frame
+/// (temporal stability) and the result clamped like `next_lod_scale`. Non-finite inputs keep the scale. Not wired.
+#[allow(dead_code)]
+fn next_lod_scale_v2(scale: f32, drawn_quads: f64, gpu_ms: f32, p: &BudgetParams) -> f32 {
+    if !scale.is_finite() || !drawn_quads.is_finite() || !(p.quad_budget > 0.0) {
+        return scale;
+    }
+    let mut r = (drawn_quads / p.quad_budget).max(0.0);
+    if p.gpu_ms_budget > 0.0 && gpu_ms.is_finite() && gpu_ms > 0.0 {
+        r = r.max((gpu_ms / p.gpu_ms_budget) as f64);
+    }
+    let dead = p.deadband.clamp(0.0, 0.9) as f64;
+    if r <= 1.0 && r >= 1.0 - dead {
+        return scale.clamp(1.0, 4096.0);
+    }
+    let centre = 1.0 - dead * 0.5;
+    let f = (r.max(1e-6) / centre).sqrt() as f32;
+    (scale * f.clamp(p.max_refine, p.max_coarsen)).clamp(1.0, 4096.0)
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -5813,6 +5852,79 @@ mod micro_raster_cost_tests {
         assert!(!micro_raster_wins(0.0, 1.0e6, &M));
         assert!(!micro_raster_wins(1.0, f64::NAN, &M));
         assert!(!micro_raster_wins(1.0, -5.0, &M));
+    }
+}
+
+#[cfg(test)]
+mod budget_v2_tests {
+    use super::*;
+
+    const P: BudgetParams = BudgetParams::DEFAULT;
+
+    fn load(scale: f32, base: f64) -> f64 {
+        base / (scale as f64 * scale as f64)
+    }
+
+    fn frames_to_band(base: f64, v2: bool) -> usize {
+        let mut s = 1.0f32;
+        for i in 0..300 {
+            let q = load(s, base);
+            if q <= QUAD_BUDGET * 1.2 && q >= QUAD_BUDGET * 0.6 && i > 0 {
+                return i;
+            }
+            s = if v2 { next_lod_scale_v2(s, q, 0.0, &P) } else { next_lod_scale(s, q) };
+        }
+        300
+    }
+
+    #[test]
+    fn converges_in_fewer_frames_than_v1() {
+        for base in [3.0e6, 5.0e7, 1.0e9] {
+            let (a, b) = (frames_to_band(base, true), frames_to_band(base, false));
+            assert!(a < b && a < 300, "base {base}: v2 {a} v1 {b}");
+        }
+    }
+
+    #[test]
+    fn per_frame_ratio_is_limited() {
+        for (q, ms) in [(1e12, 0.0f32), (0.0, 0.0), (5e6, 0.0), (1.0, 1000.0)] {
+            let n = next_lod_scale_v2(10.0, q, ms, &BudgetParams { gpu_ms_budget: 8.0, ..P });
+            assert!(n <= 10.0 * P.max_coarsen + 1e-4 && n >= 10.0 * P.max_refine - 1e-4, "q {q}: {n}");
+        }
+    }
+
+    #[test]
+    fn stable_inside_band_and_clamps() {
+        let s = 7.0f32;
+        for r in [0.8, 0.9, 1.0] {
+            assert_eq!(next_lod_scale_v2(s, QUAD_BUDGET * r, 0.0, &P), s);
+        }
+        assert_eq!(next_lod_scale_v2(1.0, 0.0, 0.0, &P), 1.0);
+        assert_eq!(next_lod_scale_v2(4096.0, 1e12, 0.0, &P), 4096.0);
+        assert_eq!(next_lod_scale_v2(3.0, f64::NAN, 0.0, &P), 3.0);
+        assert!(next_lod_scale_v2(f32::NAN, 1e6, 0.0, &P).is_nan());
+    }
+
+    #[test]
+    fn gpu_time_over_budget_coarsens_even_with_few_quads() {
+        let p = BudgetParams { gpu_ms_budget: 8.0, ..P };
+        assert!(next_lod_scale_v2(5.0, QUAD_BUDGET * 0.5, 16.0, &p) > 5.0);
+        assert!(next_lod_scale_v2(5.0, QUAD_BUDGET * 0.5, 0.0, &p) < 5.0);
+        assert!(next_lod_scale_v2(5.0, QUAD_BUDGET * 0.5, 16.0, &P) < 5.0, "gpu term off when budget is 0");
+    }
+
+    #[test]
+    fn settles_when_the_load_model_is_off() {
+        for exp in [1.5f64, 2.5] {
+            let mut s = 1.0f32;
+            let mut last = s;
+            for _ in 0..300 {
+                last = s;
+                let q = 2.0e8 / (s as f64).powf(exp);
+                s = next_lod_scale_v2(s, q, 0.0, &P);
+            }
+            assert!((s - last).abs() / s < 0.02, "exp {exp}: {last} -> {s}");
+        }
     }
 }
 
