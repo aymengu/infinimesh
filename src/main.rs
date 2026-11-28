@@ -5,6 +5,8 @@
 // A compute pass culls (frustum, normal cone, Hi-Z occlusion), picks per-edge LOD levels and
 // builds indirect draw lists per level. Edge vertices snap to the coarser neighbour level -> no cracks.
 
+#![allow(dead_code)] // TEMP: removed with the rest of the live-link code (#6)
+
 use std::{
     collections::HashMap,
     path::Path,
@@ -1838,13 +1840,6 @@ enum Action {
     ExportFbx1M,
     ExportFbx10M,
     ExportFbx100M,
-    ToggleLinkLive,
-    LinkGrab,
-    LinkBudget,
-    LinkDisconnect,
-    ToggleLinkWhole,
-    ToggleRegionSelect,
-    ClearRegion,
 }
 
 struct Button {
@@ -2363,18 +2358,9 @@ struct State {
     prev_win: Option<WinProxy>,
     win_gen: u32,
     alpha_rot: bool,
-    link_live: bool,
-    link_budget: u32,
-    link_retry: Instant,
     last_autosave: Instant,
     sculpt_dirty: bool,
-    region_mode: bool,
-    region_lock: bool,
-    region_n: usize,
-    sel_drag: Option<(f32, f32)>,
     win_sel: Option<Vec<u32>>,
-    link_was: bool,
-    link_whole: bool,
     rebased: Vec3,
     win_focus: Option<(Vec3, f32)>,
     win_cone: Option<(Vec3, Vec3)>,
@@ -2889,23 +2875,14 @@ impl State {
             have_prev: false,
             buttons: vec![],
             vrect: (0.0, 0.0, size.width.max(1) as f32, size.height.max(1) as f32),
-            live: start_live_link(9876),
+            live: None,
             win: None,
             prev_win: None,
             win_gen: 0,
             alpha_rot: true,
-            link_live: true,
-            link_budget: 1_000_000,
-            link_retry: now,
             last_autosave: now,
             sculpt_dirty: false,
-            region_mode: false,
-            region_lock: false,
-            region_n: 0,
-            sel_drag: None,
             win_sel: None,
-            link_was: false,
-            link_whole: true,
             rebased: Vec3::ZERO,
             win_focus: None,
             win_cone: None,
@@ -4009,44 +3986,6 @@ impl State {
             },
             Action::SaveMpz => self.save_mpz(),
             Action::LoadMpz => self.load_mpz(Path::new("model.mpz")),
-            Action::ToggleLinkLive => self.link_live = !self.link_live,
-            Action::ToggleLinkWhole => self.link_whole = !self.link_whole,
-            Action::ToggleRegionSelect => {
-                self.region_mode = !self.region_mode;
-                if self.region_mode {
-                    self.sculpt = false;
-                    self.deform = false;
-                }
-                self.sel_drag = None;
-            }
-            Action::ClearRegion => {
-                self.region_lock = false;
-                self.win_sel = None;
-                self.region_n = 0;
-            }
-            Action::LinkGrab => {
-                let (gvx, gvy, gvw, gvh) = self.vrect;
-                self.select_region((gvx, gvy), (gvx + gvw, gvy + gvh));
-            }
-            Action::LinkBudget => {
-                self.link_budget = match self.link_budget {
-                    b if b < 500_000 => 500_000,
-                    b if b < 1_000_000 => 1_000_000,
-                    b if b < 2_000_000 => 2_000_000,
-                    b if b < 4_000_000 => 4_000_000,
-                    b if b < 8_000_000 => 8_000_000,
-                    _ => 250_000,
-                };
-            }
-            Action::LinkDisconnect => {
-                if let Some(l) = &self.live {
-                    if let Ok(mut g) = l.out.lock() {
-                        if let Some(s) = g.take() {
-                            let _ = s.shutdown(std::net::Shutdown::Both);
-                        }
-                    }
-                }
-            }
             Action::Export1M => self.export_gltf(1_000_000),
             Action::Export10M => self.export_gltf(10_000_000),
             Action::Export100M => self.export_gltf(100_000_000),
@@ -4103,255 +4042,6 @@ impl State {
         buf.unmap();
         Some((out, w, h))
     }
-    fn select_region(&mut self, a: (f32, f32), b: (f32, f32)) {
-        let connected = self.live.as_ref().map_or(false, |l| l.connected.load(Ordering::Relaxed));
-        if !connected {
-            eprintln!("region: Blender is not connected");
-            return;
-        }
-        let (vx, vy, vw, vh) = self.vrect;
-        let mut x0 = a.0.min(b.0);
-        let mut x1 = a.0.max(b.0);
-        let mut y0 = a.1.min(b.1);
-        let mut y1 = a.1.max(b.1);
-        if x1 - x0 < 6.0 && y1 - y0 < 6.0 {
-            let cx = (x0 + x1) * 0.5;
-            let cy = (y0 + y1) * 0.5;
-            let hs = 100.0 * (self.window.scale_factor() as f32).max(0.5);
-            x0 = cx - hs;
-            x1 = cx + hs;
-            y0 = cy - hs;
-            y1 = cy + hs;
-        }
-        let eye = self.cam.eye();
-        let vp = self.prev_vp;
-        let near = self.prev_near;
-        let sw = self.config.width as i32;
-        let sh = self.config.height as i32;
-        let rx0 = ((x0.floor() as i32) - 3).clamp(0, sw - 1);
-        let ry0 = ((y0.floor() as i32) - 3).clamp(0, sh - 1);
-        let rx1 = ((x1.ceil() as i32) + 3).clamp(rx0 + 1, sw);
-        let ry1 = ((y1.ceil() as i32) + 3).clamp(ry0 + 1, sh);
-        let depth = self.read_depth_rect(rx0 as u32, ry0 as u32, (rx1 - rx0) as u32, (ry1 - ry0) as u32);
-        let mut pids: Vec<u32> = Vec::new();
-        for (i, p) in self.mesh.cpu_pb.iter().enumerate() {
-            let c = vp * p.center.extend(1.0);
-            if c.w <= 0.0 {
-                continue;
-            }
-            let sx = vx + (c.x / c.w * 0.5 + 0.5) * vw;
-            let sy = vy + (0.5 - c.y / c.w * 0.5) * vh;
-            let rpx = (p.radius / c.w * self.prev_p.1 * vh * 0.5).min(4096.0);
-            if sx + rpx < x0 || sx - rpx > x1 || sy + rpx < y0 || sy - rpx > y1 {
-                continue;
-            }
-            let q = self.mesh.cpu_quads[i];
-            let n = self.mesh.cpu_nrm[q[0] as usize]
-                + self.mesh.cpu_nrm[q[1] as usize]
-                + self.mesh.cpu_nrm[q[2] as usize]
-                + self.mesh.cpu_nrm[q[3] as usize];
-            let v = (p.center - eye).normalize_or_zero();
-            if n.normalize_or_zero().dot(v) > 0.0 {
-                continue;
-            }
-            if let Some((dd, dw, dh)) = &depth {
-                let nw = c.w - p.radius;
-                if nw > near * 0.5 {
-                    let dn = near / nw;
-                    let px = sx.floor() as i32 - rx0;
-                    let py = sy.floor() as i32 - ry0;
-                    let mut hz = 1.0f32;
-                    for oy in -1..=1i32 {
-                        for ox in -1..=1i32 {
-                            let ax = (px + ox).clamp(0, *dw as i32 - 1) as usize;
-                            let ay = (py + oy).clamp(0, *dh as i32 - 1) as usize;
-                            hz = hz.min(dd[ay * *dw as usize + ax]);
-                        }
-                    }
-                    if dn * 1.02 < hz {
-                        continue;
-                    }
-                }
-            }
-            pids.push(i as u32);
-        }
-        if pids.is_empty() {
-            eprintln!("region: nothing selected");
-            return;
-        }
-        let budget = (self.link_budget as usize).max(64);
-        let dres = (self.mesh.disp_res as usize).max(1);
-        let gsel = (((budget as f32 / pids.len() as f32).sqrt().ceil()) as usize).clamp(1, dres);
-        let keep = (budget / (gsel * gsel)).max(1);
-        if pids.len() > keep {
-            let mut c = Vec3::ZERO;
-            for &p in &pids {
-                c += self.mesh.cpu_pb[p as usize].center;
-            }
-            c /= pids.len() as f32;
-            let pb = &self.mesh.cpu_pb;
-            pids.sort_by(|x, y| {
-                let dx = (pb[*x as usize].center - c).length_squared();
-                let dy = (pb[*y as usize].center - c).length_squared();
-                dx.partial_cmp(&dy).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            pids.truncate(keep);
-        }
-        eprintln!("region: {} patches selected, sending to Blender", pids.len());
-        self.region_n = pids.len();
-        self.win_sel = Some(pids);
-        self.region_lock = true;
-        self.win_request(self.link_budget, self.link_whole);
-        self.win_sel = None;
-        self.redraw = 8;
-    }
-    fn win_view(&mut self, budget: u32, pv: bool, v: [f32; 6], local_eye: Option<Vec3>) {
-        let eye = local_eye.unwrap_or_else(|| Vec3::new(v[0], v[1], v[2]) - self.rebased);
-        let dir = Vec3::new(v[3], v[4], v[5]).normalize_or_zero();
-        if dir == Vec3::ZERO {
-            return;
-        }
-        {
-            let dd = self.cam.dist as f32;
-            self.cam.target = eye + dir * dd;
-            self.cam.pitch = (-dir.y).clamp(-1.0, 1.0).asin();
-            self.cam.yaw = (-dir.x).atan2(-dir.z);
-            self.redraw = 4;
-        }
-        if budget == 0 || self.region_lock {
-            return;
-        }
-        let mut hit: Option<(f32, usize)> = None;
-        let mut miss: Option<(f32, usize)> = None;
-        let mut cand: Vec<u32> = Vec::new();
-        self.mesh.grid.ray_candidates(eye, dir, &mut cand);
-        let use_all = cand.is_empty();
-        let scan_n = if use_all { self.mesh.cpu_pb.len() } else { cand.len() };
-        for k in 0..scan_n {
-            let i = if use_all { k } else { cand[k] as usize };
-            let p = &self.mesh.cpu_pb[i];
-            let o = p.center - eye;
-            let t = o.dot(dir);
-            let perp2 = (o.length_squared() - t * t).max(0.0);
-            let r2 = p.radius * p.radius;
-            if perp2 <= r2 {
-                let te = (t - (r2 - perp2).sqrt()).max(0.0);
-                if hit.map_or(true, |b| te < b.0) {
-                    hit = Some((te, i));
-                }
-            } else if t > 0.0 {
-                let m = perp2.sqrt() - p.radius;
-                if miss.map_or(true, |b| m < b.0) {
-                    miss = Some((m, i));
-                }
-            }
-        }
-        let Some((_, bi)) = hit.or(miss) else { return };
-        let c = self.mesh.cpu_pb[bi].center;
-        let dist = (c - eye).length().max(1e-30);
-        self.win_focus = Some((c, dist * 0.6));
-        self.win_cone = Some((eye, dir));
-        self.win_request(budget, pv);
-        self.win_focus = None;
-        self.redraw = 8;
-    }
-    fn win_flush(&mut self, pend: &mut HashMap<u32, [f32; 3]>) {
-        if pend.is_empty() {
-            return;
-        }
-        let mut idx: Vec<u32> = Vec::with_capacity(pend.len());
-        let mut pos: Vec<f32> = Vec::with_capacity(pend.len() * 3);
-        for (&i, p) in pend.iter() {
-            idx.push(i);
-            pos.extend_from_slice(p);
-        }
-        pend.clear();
-        self.win_apply(&idx, &pos);
-    }
-    fn poll_live(&mut self) {
-        if self.live.is_none() && self.link_retry.elapsed().as_secs_f32() > 1.0 {
-            self.link_retry = Instant::now();
-            self.live = start_live_link(9876);
-            if self.live.is_some() {
-                self.redraw = 8;
-            }
-        }
-        let cn = self.live.as_ref().map_or(false, |l| l.connected.load(Ordering::Relaxed));
-        if cn != self.link_was {
-            self.link_was = cn;
-            self.redraw = 8;
-        }
-        let mut last: Option<Mesh> = None;
-        let mut ctl: Vec<LiveMsg> = Vec::new();
-        if let Some(l) = &self.live {
-            while let Ok(c) = l.ctl.try_recv() {
-                ctl.push(c);
-            }
-        }
-        let mut pend: HashMap<u32, [f32; 3]> = HashMap::new();
-        for c in ctl {
-            match c {
-                LiveMsg::WinReq(b, f) => {
-                    self.win_flush(&mut pend);
-                    self.win_request(b, f & 1 != 0);
-                }
-                LiveMsg::WinDelta(i, p, gn) => {
-                    let cur = self.win.as_ref().map_or(false, |w| w.wgen == gn);
-                    let old = self.prev_win.as_ref().map_or(false, |w| w.wgen == gn);
-                    if cur {
-                        for (k, &id) in i.iter().enumerate() {
-                            if k * 3 + 2 < p.len() {
-                                pend.insert(id, [p[k * 3], p[k * 3 + 1], p[k * 3 + 2]]);
-                            }
-                        }
-                    } else if old {
-                        let mut one: HashMap<u32, [f32; 3]> = HashMap::new();
-                        for (k, &id) in i.iter().enumerate() {
-                            if k * 3 + 2 < p.len() {
-                                one.insert(id, [p[k * 3], p[k * 3 + 1], p[k * 3 + 2]]);
-                            }
-                        }
-                        self.win_flush(&mut pend);
-                        std::mem::swap(&mut self.win, &mut self.prev_win);
-                        self.win_flush(&mut one);
-                        std::mem::swap(&mut self.win, &mut self.prev_win);
-                    }
-                }
-                LiveMsg::View(b, f, v) => {
-                    self.win_flush(&mut pend);
-                    self.win_view(b, f & 1 != 0, v, None);
-                }
-                LiveMsg::ViewLocal(b, f, v, gn) => {
-                    self.win_flush(&mut pend);
-                    let wc = self
-                        .win
-                        .as_ref()
-                        .filter(|w| w.wgen == gn)
-                        .or(self.prev_win.as_ref().filter(|w| w.wgen == gn))
-                        .map(|w| (w.c, w.r));
-                    if let Some((c, r)) = wc {
-                        let eye = c + Vec3::new(v[0], v[1], v[2]) * r;
-                        self.win_view(b, f & 1 != 0, v, Some(eye));
-                    }
-                }
-                LiveMsg::Geo(_) => {}
-            }
-        }
-        self.win_flush(&mut pend);
-        if let Some(l) = &self.live {
-            while let Ok(m) = l.rx.try_recv() {
-                last = Some(m);
-            }
-        }
-        if !self.link_live {
-            last = None;
-        }
-        if let Some(m) = last {
-            self.apply_live_mesh(m);
-            self.redraw = 8;
-        }
-    }
-
     fn live_send(&self, bytes: Vec<u8>) {
         if let Some(l) = &self.live {
             let s2 = l.out.lock().ok().and_then(|g| g.as_ref().and_then(|s| s.try_clone().ok()));
@@ -5161,17 +4851,6 @@ impl State {
             }
         }
 
-        if let Some(a) = self.sel_drag {
-            let rx0 = a.0.min(self.mouse.0) / kui;
-            let ry0 = a.1.min(self.mouse.1) / kui;
-            let rx1 = a.0.max(self.mouse.0) / kui;
-            let ry1 = a.1.max(self.mouse.1) / kui;
-            ui.fill(rx0, ry0, rx1 - rx0, ry1 - ry0, 0x3d9bff, 0.15);
-            ui.fill(rx0, ry0, rx1 - rx0, 1.0, 0x3d9bff, 1.0);
-            ui.fill(rx0, ry1 - 1.0, rx1 - rx0, 1.0, 0x3d9bff, 1.0);
-            ui.fill(rx0, ry0, 1.0, ry1 - ry0, 0x3d9bff, 1.0);
-            ui.fill(rx1 - 1.0, ry0, 1.0, ry1 - ry0, 0x3d9bff, 1.0);
-        }
         // HUD
         {
             let hw = vw_l.min(280.0);
@@ -5399,44 +5078,6 @@ impl State {
             ui.toggle(ix, y, iwr, "VSync", self.vsync, Action::ToggleVsync, accent);
             y += 30.0;
             ui.toggle(ix, y, iwr, "Noise", self.noise, Action::ToggleNoise, accent);
-            y += 30.0 + 8.0;
-
-            ui.header(hx, y, hwid, "Blender link", None, 12.0);
-            y += 26.0 + 8.0;
-            let (link_txt, link_on) = match &self.live {
-                Some(l) if l.connected.load(Ordering::Relaxed) => (format!("Connected :{}", l.port), true),
-                Some(l) => (format!("Waiting :{}", l.port), false),
-                None => ("All ports busy".to_string(), false),
-            };
-            ui.textc(ix, y + 7.0, 11.0, "Status", dim);
-            ui.textr(ix + iwr, y + 7.0, 11.0, &link_txt, if link_on { accent } else { txt });
-            y += 20.0;
-            ui.toggle(ix, y, iwr, "Live cage sync", self.link_live, Action::ToggleLinkLive, accent);
-            y += 30.0;
-            ui.textc(ix, y + 7.0, 11.0, "Window polys", dim);
-            ui.textr(ix + iwr, y + 7.0, 11.0, &human_words(self.link_budget as f64), txt);
-            y += 20.0;
-            ui.toggle(ix, y, iwr, "Whole mesh preview", self.link_whole, Action::ToggleLinkWhole, accent);
-            y += 30.0 + 4.0;
-            let lbw = (iwr - 4.0) / 2.0;
-            ui.button(ix, y, lbw, 31.0, "Grab window", accent, None, 0x04101f, 12.0, Action::LinkGrab);
-            ui.button(ix + lbw + 4.0, y, lbw, 31.0, "Budget", 0x26282d, Some(0x34373e), txt, 12.0, Action::LinkBudget);
-            y += 31.0 + 4.0;
-            ui.button(ix, y, iwr, 28.0, "Disconnect", 0x26282d, Some(0x34373e), txt, 12.0, Action::LinkDisconnect);
-            y += 28.0 + 4.0;
-            let rbw = (iwr - 4.0) / 2.0;
-            let (rbg, rbd, rfg) = if self.region_mode {
-                (accent, None, 0x04101f)
-            } else {
-                (0x26282d, Some(0x34373e), txt)
-            };
-            let rlab = if self.region_mode { "Drag in view" } else { "Select region" };
-            ui.button(ix, y, rbw, 31.0, rlab, rbg, rbd, rfg, 11.0, Action::ToggleRegionSelect);
-            ui.button(ix + rbw + 4.0, y, rbw, 31.0, "Clear region", 0x26282d, Some(0x34373e), txt, 11.0, Action::ClearRegion);
-            y += 31.0 + 4.0;
-            ui.textc(ix, y + 7.0, 11.0, "Region", dim);
-            let rtxt = if self.region_lock { format!("{} patches (locked)", self.region_n) } else { "none".to_string() };
-            ui.textr(ix + iwr, y + 7.0, 11.0, &rtxt, if self.region_lock { accent } else { txt });
         }
 
         // ---------------- BOTTOM PANEL ----------------
@@ -5592,12 +5233,6 @@ impl State {
                 ui.textc(sx, cy, 11.0, d, dim);
                 sx += ui.tw(d, 11.0) + 18.0;
             }
-            let (lt, lon) = match &self.live {
-                Some(l) if l.connected.load(Ordering::Relaxed) => ("Blender link: connected", true),
-                Some(_) => ("Blender link: waiting", false),
-                None => ("Blender link: off", false),
-            };
-            ui.textc(sx + 12.0, cy, 11.0, lt, if lon { accent } else { dim });
             ui.textr(ui_w - 12.0, cy, 11.0, "Drop an .obj or .mpz file to import", dim);
         }
 
@@ -5851,8 +5486,6 @@ impl ApplicationHandler for App {
                         KeyCode::KeyW => s.apply(Action::ToggleWire),
                         KeyCode::KeyH => s.apply(Action::ToggleHeat),
                         KeyCode::KeyS => s.apply(Action::ToggleSculpt),
-                        KeyCode::KeyF => s.apply(Action::ToggleRegionSelect),
-                        KeyCode::KeyE => s.apply(Action::ClearRegion),
                         KeyCode::KeyG => s.apply(Action::ToggleDeform),
                         KeyCode::KeyD => s.apply(Action::ToggleNoise),
                         KeyCode::KeyV => s.apply(Action::ToggleVsync),
@@ -5897,18 +5530,10 @@ impl ApplicationHandler for App {
                             if let Some(a) = s.hit(s.mouse) {
                                 s.apply(a);
                             } else if s.in_vp(s.mouse) {
-                                if s.region_mode && !s.sculpt && !s.deform {
-                                    s.sel_drag = Some(s.mouse);
-                                } else {
-                                    s.left = true;
-                                }
+                                s.left = true;
                             }
                         } else {
                             s.left = false;
-                            if let Some(a) = s.sel_drag.take() {
-                                let b = s.mouse;
-                                s.select_region(a, b);
-                            }
                         }
                     }
                     MouseButton::Right => s.right = pressed && s.in_vp(s.mouse),
@@ -5920,7 +5545,7 @@ impl ApplicationHandler for App {
                 let (nx, ny) = (position.x as f32, position.y as f32);
                 let (dx, dy) = (nx - s.mouse.0, ny - s.mouse.1);
                 s.mouse = (nx, ny);
-                let tool = s.sculpt || s.deform || s.region_mode;
+                let tool = s.sculpt || s.deform;
                 let pan = s.mid || (!tool && (s.right || (s.left && s.shift)));
                 let orbit = (!tool && s.left && !s.shift) || (tool && s.right);
                 if pan {
@@ -5961,12 +5586,6 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if let Some(s) = self.state.as_mut() {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll_live())).is_err() {
-                eprintln!("poll_live panicked; dropping the Blender window state");
-                s.win = None;
-                s.prev_win = None;
-                s.redraw = 8;
-            }
             if s.sculpt_dirty && !s.left && s.next_tile > 0 && s.last_autosave.elapsed().as_secs() >= 60 {
                 s.autosave();
             }
@@ -5974,12 +5593,7 @@ impl ApplicationHandler for App {
                 el.set_control_flow(ControlFlow::Poll);
                 s.window.request_redraw();
             } else {
-                let wake = if s.live.is_some() {
-                    ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(8))
-                } else {
-                    ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(500))
-                };
-                el.set_control_flow(wake);
+                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(500)));
             }
         }
     }
