@@ -4,6 +4,10 @@ struct PB {
 };
 
 @group(0) @binding(0) var<uniform> u: U;
+
+fn eval_pos_u(pid: u32, uv: vec2<f32>) -> vec3<f32> {
+  return eval_pos_b(pid, uv, u.cfg4.x);
+}
 @group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> quads: array<u32>;
 @group(0) @binding(3) var<storage, read> pbs: array<PB>;
@@ -222,10 +226,10 @@ fn dfs_emit(pid: u32, second: bool) {
     let v0 = f32(ty) / kk;
     let u1 = (tx + 1.0) / kk;
     let v1 = (ty + 1.0) / kk;
-    let p00 = eval_pos(pid, vec2<f32>(u0, v0));
-    let p10 = eval_pos(pid, vec2<f32>(u1, v0));
-    let p11 = eval_pos(pid, vec2<f32>(u1, v1));
-    let p01 = eval_pos(pid, vec2<f32>(u0, v1));
+    let p00 = eval_pos_u(pid, vec2<f32>(u0, v0));
+    let p10 = eval_pos_u(pid, vec2<f32>(u1, v0));
+    let p11 = eval_pos_u(pid, vec2<f32>(u1, v1));
+    let p01 = eval_pos_u(pid, vec2<f32>(u0, v1));
 
     if (d > 0u) {
       let cc = (p00 + p10 + p11 + p01) * 0.25;
@@ -335,10 +339,10 @@ fn node_corners(pid: u32, d: u32, txl: u32, tyl: u32, txh: u32, tyh: u32) -> arr
   let ty = f32(tyl) + f32(tyh) * 4294967296.0;
   let kk = exp2(f32(d));
   return array<vec3<f32>, 4>(
-    eval_pos(pid, vec2<f32>(tx / kk, ty / kk)),
-    eval_pos(pid, vec2<f32>((tx + 1.0) / kk, ty / kk)),
-    eval_pos(pid, vec2<f32>((tx + 1.0) / kk, (ty + 1.0) / kk)),
-    eval_pos(pid, vec2<f32>(tx / kk, (ty + 1.0) / kk)));
+    eval_pos_u(pid, vec2<f32>(tx / kk, ty / kk)),
+    eval_pos_u(pid, vec2<f32>((tx + 1.0) / kk, ty / kk)),
+    eval_pos_u(pid, vec2<f32>((tx + 1.0) / kk, (ty + 1.0) / kk)),
+    eval_pos_u(pid, vec2<f32>(tx / kk, (ty + 1.0) / kk)));
 }
 
 fn node_edges(c: array<vec3<f32>, 4>) -> array<f32, 4> {
