@@ -9430,6 +9430,97 @@ mod sage_measured_score_tests {
 }
 
 #[cfg(test)]
+mod equal_error_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    const ML: u32 = 5;
+
+    /// Smallest budget (bisection in log space, `lo`..`hi`) for which `alloc` reaches `target` measured error; returns the quads that
+    /// assignment really uses, or None when even `hi` does not reach it.
+    fn quads_at_error(score: &dyn Fn(&[u32]) -> f64, alloc: &dyn Fn(f64) -> Vec<u32>, target: f64, lo: f64, hi: f64) -> Option<f64> {
+        if score(&alloc(hi)) > target {
+            return None;
+        }
+        let (mut a, mut b) = (lo.ln(), hi.ln());
+        for _ in 0..40 {
+            let mid = 0.5 * (a + b);
+            if score(&alloc(mid.exp())) <= target { b = mid } else { a = mid }
+        }
+        let lv = alloc(b.exp());
+        assert!(levels_quads(&lv) <= b.exp() + 1e-6);
+        Some(levels_quads(&lv))
+    }
+
+    #[test]
+    fn quads_needed_at_equal_error_on_two_real_cages() {
+        eprintln!("cage eye | target err (oracle+2%) | quads needed: oracle distLOD decay(fitted) floor(0.4, min_gain)");
+        let eyes = [Vec3::new(0.0, 0.0, 4.0), Vec3::new(3.0, 2.0, 3.0), Vec3::new(0.5, -0.5, 1.8)];
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let tabs: Vec<Vec<f32>> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), ML)
+                })
+                .collect();
+            let fitted = tabs.iter().map(|t| fit_error_decay(t)).sum::<f32>() / tabs.len() as f32;
+            for (k, &eye) in eyes.iter().enumerate() {
+                let all = cage_patches(&m, &infos, eye, 1.0, 1080.0);
+                let live: Vec<usize> = (0..all.len()).filter(|&i| all[i].importance > 0.0).collect();
+                if live.is_empty() {
+                    continue;
+                }
+                let p: Vec<SagePatch> = live.iter().map(|&i| all[i]).collect();
+                let tab: Vec<Vec<f32>> = live.iter().map(|&i| tabs[i].clone()).collect();
+                let w: Vec<f32> = p.iter().map(|x| x.importance).collect();
+                let score = |lv: &[u32]| -> f64 { (0..lv.len()).map(|i| w[i] as f64 * tab[i][lv[i].min(ML) as usize] as f64).sum() };
+                // Oracle stopping point: the error it reaches with a huge budget, plus 2%.
+                let oracle = |b: f64| -> Vec<u32> {
+                    let mut lv = vec![0u32; w.len()];
+                    let mut used = w.len() as f64;
+                    let mut heap = std::collections::BinaryHeap::new();
+                    let push = |h: &mut std::collections::BinaryHeap<RefineStep>, i: usize, l: u32| {
+                        if l < ML {
+                            let u = w[i] as f64 * (tab[i][l as usize] - tab[i][l as usize + 1]) as f64 / (level_quads(l + 1) - level_quads(l));
+                            if u > 0.0 {
+                                h.push(RefineStep { utility: u, idx: i, level: l });
+                            }
+                        }
+                    };
+                    for i in 0..w.len() {
+                        push(&mut heap, i, 0);
+                    }
+                    while let Some(s) = heap.pop() {
+                        let extra = level_quads(s.level + 1) - level_quads(s.level);
+                        if used + extra <= b {
+                            used += extra;
+                            lv[s.idx] = s.level + 1;
+                            push(&mut heap, s.idx, s.level + 1);
+                        }
+                    }
+                    lv
+                };
+                let (lo, hi) = (p.len() as f64, 1e9);
+                let target = score(&oracle(hi)) * 1.02;
+                let mean_ge = p.iter().map(|x| x.importance as f64 * x.info.geom_err as f64).sum::<f64>() / p.len() as f64;
+                let min_gain = (0.01 * mean_ge) as f32;
+                let q_or = quads_at_error(&score, &oracle, target, lo, hi);
+                let q_dist = quads_at_error(&score, &|b| distance_lod_levels(&p, b), target, lo, hi);
+                let q_dec = quads_at_error(&score, &|b| allocate_levels_decay(&p, b, fitted), target, lo, hi);
+                let q_flo = quads_at_error(&score, &|b| allocate_levels_floor(&p, b, fitted, 0.4, min_gain), target, lo, hi);
+                let f = |q: Option<f64>| q.map_or("unreached".to_string(), |x| format!("{x}"));
+                eprintln!("{name} {k} | {target:.4} | {} {} {} {} | min_gain {min_gain:.2e}", f(q_or), f(q_dist), f(q_dec), f(q_flo));
+                assert!(q_or.is_some(), "the oracle reaches its own target by construction");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod floor_predictor_tests {
     use super::sage_real_cage_tests::{cage, quad_reference};
     use super::*;
