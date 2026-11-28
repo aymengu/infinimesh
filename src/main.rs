@@ -1991,6 +1991,24 @@ fn age_self_info(i: &mut PatchSelfInfo) {
     i.age_frames = i.age_frames.saturating_add(1);
 }
 
+/// SAGE visual importance in [0, 1] of a patch: how much extra detail on it would be noticed. Own formula:
+/// area term a/(a+500) (screen area in px^2, saturating), shape term 0.4 + 0.6 * (0.5 silhouette + 0.5 k/(k+1)) with k = curvature,
+/// motion term 0.5 + 0.5 / (1 + motion_px / 16) (fast motion hides fine detail), centre term 1 - 0.5 * centre_dist
+/// (0 = screen centre, 1 = corner). Inputs are clamped to their ranges; any non-finite input gives 0. Not wired.
+#[allow(dead_code)]
+fn visual_importance(screen_area_px: f32, silhouette: f32, curvature: f32, motion_px: f32, centre_dist: f32) -> f32 {
+    if ![screen_area_px, silhouette, curvature, motion_px, centre_dist].iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    let a = screen_area_px.max(0.0);
+    let k = curvature.max(0.0);
+    let area = a / (a + 500.0);
+    let shape = 0.4 + 0.6 * (0.5 * silhouette.clamp(0.0, 1.0) + 0.5 * k / (k + 1.0));
+    let motion = 0.5 + 0.5 / (1.0 + motion_px.max(0.0) / 16.0);
+    let centre = 1.0 - 0.5 * centre_dist.clamp(0.0, 1.0);
+    (area * shape * motion * centre).clamp(0.0, 1.0)
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7702,5 +7720,45 @@ mod self_info_tests {
         assert_eq!(o.curvature, 65504.0);
         assert_eq!(o.tile_state, 3);
         assert_eq!(o.uncertainty, 200);
+    }
+}
+
+#[cfg(test)]
+mod visual_importance_tests {
+    use super::*;
+
+    fn vi(a: f32, s: f32, k: f32, m: f32, c: f32) -> f32 {
+        visual_importance(a, s, k, m, c)
+    }
+
+    #[test]
+    fn monotone_in_area_silhouette_and_curvature() {
+        let mut last = -1.0;
+        for a in [0.0, 1.0, 10.0, 100.0, 1e3, 1e5, 1e9] {
+            let v = vi(a, 0.5, 1.0, 0.0, 0.0);
+            assert!(v >= last);
+            last = v;
+        }
+        assert!(vi(1e3, 1.0, 1.0, 0.0, 0.0) > vi(1e3, 0.0, 1.0, 0.0, 0.0));
+        assert!(vi(1e3, 0.5, 5.0, 0.0, 0.0) > vi(1e3, 0.5, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn decreases_with_centre_distance_and_motion() {
+        assert!(vi(1e3, 0.5, 1.0, 0.0, 1.0) < vi(1e3, 0.5, 1.0, 0.0, 0.0));
+        assert!(vi(1e3, 0.5, 1.0, 64.0, 0.0) < vi(1e3, 0.5, 1.0, 0.0, 0.0));
+        assert!(vi(1e3, 0.5, 1.0, 1e6, 0.0) > 0.0, "motion never removes importance entirely");
+    }
+
+    #[test]
+    fn bounded_and_bad_input_is_zero() {
+        for a in [0.0, 5.0, 1e12] {
+            let v = vi(a, 1.0, 1e6, 0.0, 0.0);
+            assert!((0.0..=1.0).contains(&v));
+        }
+        assert_eq!(vi(0.0, 1.0, 1.0, 0.0, 0.0), 0.0);
+        assert_eq!(vi(f32::NAN, 0.5, 1.0, 0.0, 0.0), 0.0);
+        assert_eq!(vi(100.0, 0.5, f32::INFINITY, 0.0, 0.0), 0.0);
+        assert_eq!(vi(-5.0, 0.5, 1.0, -3.0, 9.0), 0.0);
     }
 }
