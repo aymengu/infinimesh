@@ -20,7 +20,8 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
   With the "Budget controller v2" toggle (key K) the measured GPU time steers the LOD scale (8 ms target).
 - **Benchmark path (in progress):** `src/bench.rs` provides a deterministic closed camera orbit so all modes see identical conditions.
   `bench_report_csv` writes the per-frame metrics plus per-mode mean and p95 rows with a fixed column order (`gpu_ms` empty when unmeasured).
-  Still to come: frames from the path, headless `--bench`, live mode switch.
+  Key M cycles the selected SAGE mode A..F (HUD row `SAGE A: original (M)`); this is a label only for now, the renderer still runs the original path.
+  Still to come: frames from the path and the headless `--bench` run.
 
 ## Deviations / honest limits
 Detail finer than the 256x256 displacement tile of an edited patch is interpolated, and the patch surface is an approximation of the subdivision limit surface (see `docs/ARCHITECTURE.md`, known weak points).
