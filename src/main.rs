@@ -9878,6 +9878,48 @@ mod limit_floor_tests {
 }
 
 #[cfg(test)]
+mod limit_blend_tests {
+    use super::sage_real_cage_tests::cage;
+    use super::*;
+
+    #[test]
+    fn blend_histogram_against_the_limit_surface() {
+        eprintln!("mesh | winners 0.75/0.0/0.25/0.5/1.0 | mean max err (patch size) at 0.75 0.0 0.25 0.5 1.0 | mean of per-patch best");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = refine_mesh_to(weld_by_position(&cage(4, bump), 1e-4), 1536);
+            let (mut hist, mut sums, mut best_sum, mut n) = ([0u32; 5], [0.0f64; 5], 0.0f64, 0u32);
+            for qi in (0..m.quads.len()).step_by(100) {
+                let q = m.quads[qi];
+                let (p, nr) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                let reference = limit_patch_reference(&m, qi, 2);
+                let errs: Vec<f32> = BLEND_CANDIDATES.iter().map(|&b| patch_geom_error(&p, &nr, b, 16, &reference).0).collect();
+                let w = best_blend(&p, &nr, 16, &reference);
+                hist[BLEND_CANDIDATES.iter().position(|&b| b == w).unwrap_or(0)] += 1;
+                for k in 0..5 {
+                    sums[k] += errs[k] as f64;
+                }
+                best_sum += errs.iter().cloned().fold(f32::MAX, f32::min) as f64;
+                n += 1;
+                assert!(errs.iter().all(|e| e.is_finite()));
+            }
+            let c = n as f64;
+            eprintln!(
+                "{name} | {:?} | {:.4} {:.4} {:.4} {:.4} {:.4} | {:.4}",
+                hist,
+                sums[0] / c,
+                sums[1] / c,
+                sums[2] / c,
+                sums[3] / c,
+                sums[4] / c,
+                best_sum / c
+            );
+            assert!(hist.iter().sum::<u32>() == n && n > 5);
+            assert!(best_sum <= sums[0] + 1e-9, "per-patch best cannot be worse than fixed 0.75");
+        }
+    }
+}
+
+#[cfg(test)]
 mod sage_measured_score_tests {
     use super::sage_real_cage_tests::{cage, quad_reference};
     use super::*;
