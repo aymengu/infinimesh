@@ -1719,6 +1719,13 @@ fn eval_pos_blend_cpu(p: &[Vec3; 4], n: &[Vec3; 4], uv: (f32, f32), blend: f32) 
     b.lerp(ph, blend)
 }
 
+/// Patch blend selected by the default-off SAGE toggle: 0.75 (the shader's value) when off, 0.25 when on
+/// (DECISIONS #216: 11-19% lower position error against the Catmull-Clark limit surface).
+#[allow(dead_code)]
+fn blend_for(low: bool) -> f32 {
+    if low { 0.25 } else { 0.75 }
+}
+
 /// CPU mirror of `eval_nrm` in src/common.wgsl: normalised bilinear blend of the corner normals.
 #[allow(dead_code)]
 fn eval_nrm_cpu(n: &[Vec3; 4], uv: (f32, f32)) -> Vec3 {
@@ -8140,6 +8147,35 @@ mod hiz_model_tests {
         let cull = include_str!("cull.wgsl");
         for t in ["ceil(log2(max(max(wpx, hpx), 1.0)))", "clamp(mip, 0, i32(u.cfg2.y) - 1)", "let dn = near / (dist - r);", "dn * 1.02 < hz"] {
             assert!(cull.contains(t), "cull.wgsl lost `{t}`");
+        }
+    }
+}
+
+#[cfg(test)]
+mod blend_for_tests {
+    use super::*;
+
+    #[test]
+    fn blend_for_values() {
+        assert_eq!(blend_for(false), 0.75);
+        assert_eq!(blend_for(true), 0.25);
+    }
+
+    #[test]
+    fn blend_for_shared_edge_is_identical_from_both_patches() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let (p0, p1) = (v(0.0, 0.0, 0.1), v(1.0, 0.0, -0.05));
+        let (n0, n1) = (v(0.1, 0.2, 1.0).normalize(), v(-0.2, 0.1, 1.0).normalize());
+        // A: edge p0->p1 along v = 0; B: same edge walked p1->p0, other corners and normals unrelated
+        let a = ([p0, p1, v(1.0, 1.0, 0.3), v(0.0, 1.0, 0.0)], [n0, n1, v(0.0, 0.5, 1.0).normalize(), v(0.3, 0.0, 1.0).normalize()]);
+        let b = ([p1, p0, v(0.0, -1.0, -0.2), v(1.0, -1.0, 0.4)], [n1, n0, v(0.4, -0.2, 1.0).normalize(), v(-0.5, 0.1, 1.0).normalize()]);
+        for low in [false, true] {
+            for k in 0..=8 {
+                let t = k as f32 / 8.0;
+                let pa = eval_pos_blend_cpu(&a.0, &a.1, (t, 0.0), blend_for(low));
+                let pb = eval_pos_blend_cpu(&b.0, &b.1, (1.0 - t, 0.0), blend_for(low));
+                assert!((pa - pb).length() < 1e-6, "low={low} t={t}: {pa:?} vs {pb:?}");
+            }
         }
     }
 }
