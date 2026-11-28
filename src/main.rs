@@ -629,7 +629,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
     }
     let budget = (1024u64 << 20).min(maxb);
     let d = 256u32;
-    let tile_bytes = (((d + 1) * (d + 1) + 1) & !1) as u64 * 2;
+    let tile_bytes = tile_bytes(d);
     let max_tiles = ((budget / tile_bytes).min(pc as u64)).max(1) as u32;
     let disp_bytes = max_tiles as u64 * tile_bytes;
 
@@ -1633,6 +1633,11 @@ fn accumulate_origin(origin: glam::DVec3, shift: Vec3) -> glam::DVec3 {
     origin + shift.as_dvec3()
 }
 
+/// Bytes of one displacement tile: (d+1)^2 f16 texels rounded up to an even count (two per u32), matching `stride` in brush.wgsl.
+fn tile_bytes(d: u32) -> u64 {
+    (((d + 1) * (d + 1) + 1) & !1) as u64 * 2
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -2541,7 +2546,7 @@ impl State {
             make_alpha_tex(&device, &queue, &da, ALPHA_RES, ALPHA_RES)
         };
         let page = vec![NO_TILE; mesh.patch_count as usize];
-        let undo_tw = (((mesh.disp_res + 1) * (mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+        let undo_tw = tile_bytes(mesh.disp_res) as u64;
         let undo_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("undo"),
             size: UNDO_SLOTS as u64 * undo_tw,
@@ -2751,7 +2756,7 @@ impl State {
     }
 
     fn save_sculpt(&mut self) {
-        let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(self.mesh.disp_res) as u64;
         let n = self.next_tile as u64;
         if n == 0 {
             return;
@@ -2799,7 +2804,7 @@ impl State {
         let d = self.mesh.disp_res as usize;
         let s = d + 1;
         let stride = (s * s + 1) & !1;
-        let tw = (((d + 1) * (d + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(d as u32) as u64;
         let n = self.next_tile as u64;
         let mut disp: Vec<u8> = Vec::new();
         if n > 0 {
@@ -2983,7 +2988,7 @@ impl State {
         let d = self.mesh.disp_res as usize;
         let s = d + 1;
         let stride = (s * s + 1) & !1;
-        let tw = (((d + 1) * (d + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(d as u32) as u64;
         let n = self.next_tile as u64;
         let mut disp: Vec<u8> = Vec::new();
         if n > 0 {
@@ -3309,7 +3314,7 @@ impl State {
             return;
         }
         let (pc, res, n) = (rd(4).unwrap(), rd(8).unwrap(), rd(12).unwrap());
-        let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as usize;
+        let tw = tile_bytes(self.mesh.disp_res) as usize;
         let page_end = 16 + pc as usize * 4;
         let data_end = page_end + n as usize * tw;
         if pc != self.mesh.patch_count || res != self.mesh.disp_res || n > self.mesh.max_tiles || bytes.len() != data_end {
@@ -3407,7 +3412,7 @@ impl State {
         }
     }
     fn save_mpz(&mut self) {
-        let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(self.mesh.disp_res) as u64;
         let n = self.next_tile as u64;
         let mut disp: Vec<u8> = Vec::new();
         if n > 0 {
@@ -3616,7 +3621,7 @@ impl State {
             eprintln!("object drop failed: not enough sculpt tiles");
             return;
         }
-        let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(self.mesh.disp_res) as u64;
         let mut enc = self.device.create_command_encoder(&Default::default());
         if old_n > 0 {
             enc.copy_buffer_to_buffer(&self.mesh.disp, 0, &g.disp, 0, old_n as u64 * tw);
@@ -3758,7 +3763,7 @@ impl State {
 
 
     fn read_disp_bytes(&self) -> Vec<u8> {
-        let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+        let tw = tile_bytes(self.mesh.disp_res) as u64;
         let n = self.next_tile as u64;
         let mut disp: Vec<u8> = Vec::new();
         if n > 0 {
@@ -4495,7 +4500,7 @@ impl State {
         }
 
         {
-            let tw = (((self.mesh.disp_res + 1) * (self.mesh.disp_res + 1) + 1) / 2 * 4) as u64;
+            let tw = tile_bytes(self.mesh.disp_res) as u64;
             for (tile, slot) in std::mem::take(&mut self.pending_restore) {
                 enc.copy_buffer_to_buffer(&self.undo_buf, slot as u64 * tw, &self.mesh.disp, tile as u64 * tw, tw);
             }
@@ -5145,5 +5150,31 @@ mod origin_tests {
     fn opposite_shifts_cancel() {
         let s = Vec3::new(3.7, 1.1, -9.9);
         assert_eq!(accumulate_origin(accumulate_origin(glam::DVec3::ZERO, s), -s), glam::DVec3::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod tile_size_tests {
+    use super::*;
+
+    #[test]
+    fn matches_old_formula() {
+        for d in [1u32, 2, 3, 7, 8, 63, 128, 255, 256, 257] {
+            assert_eq!(tile_bytes(d), (((d + 1) * (d + 1) + 1) / 2 * 4) as u64, "d {d}");
+        }
+    }
+
+    #[test]
+    fn multiple_of_four_and_holds_all_texels() {
+        for d in 1..300u32 {
+            let b = tile_bytes(d);
+            assert_eq!(b % 4, 0);
+            assert!(b >= ((d + 1) * (d + 1)) as u64 * 2);
+        }
+    }
+
+    #[test]
+    fn brush_shader_uses_even_stride() {
+        assert!(include_str!("brush.wgsl").contains("(texels + 1u) & ~1u"));
     }
 }
