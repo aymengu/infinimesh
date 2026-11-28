@@ -4085,6 +4085,8 @@ struct State {
     worst: f32,
     worst_shown: f32,
     worst_t: Instant,
+    /// Per-pass CPU encode time EMAs filled by `render` (see `PassTimes`).
+    pass_times: PassTimes,
 }
 
 impl State {
@@ -4669,6 +4671,7 @@ impl State {
             worst: 0.0,
             worst_shown: 0.0,
             worst_t: now,
+            pass_times: PassTimes::default(),
         };
         s.rebuild_bgs();
         s
@@ -6661,6 +6664,7 @@ impl State {
         };
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut pt = self.pass_times;
 
         if self.reset_sculpt {
             enc.clear_buffer(&self.mesh.disp, 0, None);
@@ -6679,60 +6683,64 @@ impl State {
         }
         if brush_count > 0 {
             let bpr = (self.mesh.disp_res + 8) / 8;
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("brush"), timestamp_writes: None });
-            pass.set_pipeline(&self.cs_brush);
-            pass.set_bind_group(0, self.brush_bg.as_ref().unwrap(), &[]);
-            pass.dispatch_workgroups(brush_count, bpr * bpr, 1);
-        }
-
-        if self.cull_queue && self.q_cap > 0 {
-            self.record_cull_queue(&mut enc, pc);
-        } else {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull"), timestamp_writes: None });
-            pass.set_bind_group(0, self.cull_bg.as_ref().unwrap(), &[]);
-            pass.set_pipeline(&self.cs_reset);
-            pass.dispatch_workgroups(1, 1, 1);
-            pass.set_pipeline(&self.cs_cull);
-            pass.dispatch_workgroups((pc + 63) / 64, 1, 1);
-        }
-
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(bgc),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
+            timed(&mut pt, PassId::Brush, || {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("brush"), timestamp_writes: None });
+                pass.set_pipeline(&self.cs_brush);
+                pass.set_bind_group(0, self.brush_bg.as_ref().unwrap(), &[]);
+                pass.dispatch_workgroups(brush_count, bpr * bpr, 1);
             });
-            let pi = (if self.wire { 2 } else { 0 }) + (if self.hw_cull { 1 } else { 0 });
-            let pipe = self.pipes[pi].as_ref().or(self.pipes[if self.hw_cull { 1 } else { 0 }].as_ref()).unwrap();
-            pass.set_pipeline(pipe);
-            pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
-            pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
-            pass.set_bind_group(0, self.render_bg.as_ref().unwrap(), &[]);
-            for l in 0..NL {
-                pass.set_bind_group(1, &self.level_bg, &[(l * 256) as u32]);
-                if l <= IDX_MAX {
-                    pass.set_index_buffer(self.index_bufs[l].slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed_indirect(&self.args_buf, (l * 20) as u64);
-                } else {
-                    pass.draw_indirect(&self.args_buf, (l * 20) as u64);
-                }
-            }
         }
 
-        self.record_hiz(&mut enc);
+        timed(&mut pt, PassId::Cull, || {
+            if self.cull_queue && self.q_cap > 0 {
+                self.record_cull_queue(&mut enc, pc);
+            } else {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull"), timestamp_writes: None });
+                pass.set_bind_group(0, self.cull_bg.as_ref().unwrap(), &[]);
+                pass.set_pipeline(&self.cs_reset);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(&self.cs_cull);
+                pass.dispatch_workgroups((pc + 63) / 64, 1, 1);
+            }
+        });
+
+        timed(&mut pt, PassId::Render, || {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("main"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(bgc),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let pi = (if self.wire { 2 } else { 0 }) + (if self.hw_cull { 1 } else { 0 });
+                let pipe = self.pipes[pi].as_ref().or(self.pipes[if self.hw_cull { 1 } else { 0 }].as_ref()).unwrap();
+                pass.set_pipeline(pipe);
+                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
+                pass.set_bind_group(0, self.render_bg.as_ref().unwrap(), &[]);
+                for l in 0..NL {
+                    pass.set_bind_group(1, &self.level_bg, &[(l * 256) as u32]);
+                    if l <= IDX_MAX {
+                        pass.set_index_buffer(self.index_bufs[l].slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed_indirect(&self.args_buf, (l * 20) as u64);
+                    } else {
+                        pass.draw_indirect(&self.args_buf, (l * 20) as u64);
+                    }
+                }
+        });
+
+        timed(&mut pt, PassId::Hiz, || self.record_hiz(&mut enc));
 
         if self.phase2 {
             {
@@ -6773,7 +6781,7 @@ impl State {
                     }
                 }
             }
-            self.record_hiz(&mut enc);
+            timed(&mut pt, PassId::Hiz, || self.record_hiz(&mut enc));
         }
 
         {
@@ -6819,6 +6827,7 @@ impl State {
             enc.copy_buffer_to_buffer(&self.args2_buf, (STAT_BASE as u64 + 2) * 4, &self.rb_buf, (ARGS_U32 * 4) as u64, 4);
             enc.copy_buffer_to_buffer(&self.q_ctl, 20, &self.rb_buf, ((ARGS_U32 + 1) * 4) as u64, 4);
         }
+        self.pass_times = pt;
         self.queue.submit(Some(enc.finish()));
         self.window.pre_present_notify();
         frame.present();
