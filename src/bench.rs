@@ -48,19 +48,27 @@ const BENCH_FAR: f32 = 1.0e5;
 /// Pure and deterministic; empty when `viewport` has a zero side or the mesh has no quads. Quads with bad indices have all-zero
 /// geometry and importance 0.
 pub fn bench_frames(mesh: &Mesh, path: &[BenchCam], viewport: (u32, u32)) -> Vec<Vec<SagePatch>> {
+    bench_frames_px(mesh, path, viewport).0
+}
+
+/// `bench_frames` plus, per frame and patch, the projected patch edge length in pixels (`sqrt` of the clamped screen-space
+/// bounding-box area used for the importance; 0 when the patch is hidden, i.e. importance 0). Same order as the patches.
+pub fn bench_frames_px(mesh: &Mesh, path: &[BenchCam], viewport: (u32, u32)) -> (Vec<Vec<SagePatch>>, Vec<Vec<f32>>) {
     let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
     if viewport.0 == 0 || viewport.1 == 0 || mesh.quads.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let infos = mesh_self_infos(mesh);
     let proj = Mat4::perspective_rh(BENCH_FOV, vw / vh, BENCH_NEAR, BENCH_FAR);
     let ok = |q: &[u32; 4]| q.iter().all(|&i| (i as usize) < mesh.pos.len() && (i as usize) < mesh.nrm.len());
     let mut prev: Vec<Option<(f32, f32)>> = vec![None; mesh.quads.len()];
     let mut frames = Vec::with_capacity(path.len());
+    let mut sizes = Vec::with_capacity(path.len());
     for cam in path {
         let vp = proj * Mat4::look_at_rh(cam.eye, cam.target, Vec3::Y);
         let mut cur: Vec<Option<(f32, f32)>> = vec![None; mesh.quads.len()];
         let mut frame = Vec::with_capacity(mesh.quads.len());
+        let mut size_row = vec![0.0f32; mesh.quads.len()];
         for (qi, q) in mesh.quads.iter().enumerate() {
             let info = infos[qi];
             if !ok(q) {
@@ -103,14 +111,18 @@ pub fn bench_frames(mesh: &Mesh, path: &[BenchCam], viewport: (u32, u32)) -> Vec
                     };
                     let centre_dist = ((nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2).min(1.0);
                     importance = visual_importance(area, 1.0 - facing.abs().min(1.0), info.curvature, motion, centre_dist);
+                    if importance > 0.0 {
+                        size_row[qi] = area.max(0.0).sqrt();
+                    }
                 }
             }
             frame.push(SagePatch { info, importance, distance });
         }
         prev = cur;
         frames.push(frame);
+        sizes.push(size_row);
     }
-    frames
+    (frames, sizes)
 }
 
 /// Fixed bench settings: frames on the path, viewport, highest level of the per-patch error tables.
@@ -440,5 +452,23 @@ mod tests {
         assert!(r[1].pop_vis <= r[1].pop - 0.0);
         let entering = r[1].pop - r[1].pop_vis;
         assert!(entering > 0.0, "entering patch must be in pop but not in pop_vis: {r:?}");
+    }
+
+    #[test]
+    fn bench_frames_px_hidden_zero_visible_positive_and_deterministic() {
+        let m = quad_mesh(0.0, 1.0);
+        let path = bench_camera_path(4, 3.0, Vec3::new(0.5, 0.5, 0.0));
+        let (f, px) = bench_frames_px(&m, &path, BENCH_VIEWPORT);
+        assert_eq!((f.len(), px.len()), (4, 4));
+        for (fr, row) in f.iter().zip(&px) {
+            assert_eq!(fr.len(), row.len());
+            for (p, &s) in fr.iter().zip(row) {
+                assert!(s.is_finite() && s >= 0.0);
+                assert_eq!(p.importance > 0.0, s > 0.0, "size must be 0 exactly for hidden patches");
+            }
+        }
+        assert!(px.iter().flatten().any(|&s| s > 0.0), "a quad in front of the camera must be visible in some frame");
+        assert_eq!(bench_frames_px(&m, &path, BENCH_VIEWPORT).1, px);
+        assert_eq!(bench_frames(&m, &path, BENCH_VIEWPORT).len(), 4);
     }
 }
