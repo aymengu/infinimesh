@@ -235,8 +235,13 @@ fn build_mesh_ex(mut pos: Vec<Vec3>, faces: Vec<Vec<u32>>, norm: bool) -> Result
 const MIN_PATCHES: usize = 200_000; // 200k patches * 2 * 4^14 = 107T tris at level 14
 static REFINE_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MIN_PATCHES);
 
-fn refine_mesh(mut m: Mesh) -> Mesh {
-    while m.quads.len() < REFINE_MIN.load(Ordering::Relaxed) {
+fn refine_mesh(m: Mesh) -> Mesh {
+    refine_mesh_to(m, REFINE_MIN.load(Ordering::Relaxed))
+}
+
+/// Catmull-Clark steps until the mesh has at least `min_quads` quads (`refine_mesh` with an explicit target).
+fn refine_mesh_to(mut m: Mesh, min_quads: usize) -> Mesh {
+    while m.quads.len() < min_quads {
         let nv = m.pos.len();
         let old = std::mem::take(&mut m.quads);
         let nq = old.len();
@@ -1742,6 +1747,124 @@ fn cc_limit_vertex(v: Vec3, edges: &[Vec3], faces: &[Vec3]) -> Option<(Vec3, Vec
         return None;
     }
     Some((pos, nrm.normalize()))
+}
+
+/// Catmull-Clark limit positions of all vertices of a closed, consistently wound quad mesh (`cc_limit_vertex`). Vertices whose
+/// one-ring cannot be walked (boundary, non-manifold, valence < 3) keep their own position. Own implementation, not wired.
+#[allow(dead_code)]
+fn limit_positions(m: &Mesh) -> Vec<Vec3> {
+    // per vertex: neighbour a -> (neighbour b, opposite corner) of the quad where b follows a around the vertex
+    let mut ring: Vec<HashMap<u32, (u32, u32)>> = vec![HashMap::new(); m.pos.len()];
+    for q in &m.quads {
+        for k in 0..4 {
+            ring[q[k] as usize].insert(q[(k + 1) % 4], (q[(k + 3) % 4], q[(k + 2) % 4]));
+        }
+    }
+    (0..m.pos.len())
+        .map(|v| {
+            let r = &ring[v];
+            let fallback = m.pos[v];
+            let Some(&start) = r.keys().min() else { return fallback };
+            let (mut edges, mut faces) = (Vec::new(), Vec::new());
+            let mut a = start;
+            for _ in 0..=r.len() {
+                let Some(&(b, opp)) = r.get(&a) else { return fallback };
+                edges.push(m.pos[a as usize]);
+                faces.push(m.pos[opp as usize]);
+                a = b;
+                if a == start {
+                    break;
+                }
+            }
+            if a != start || edges.len() != r.len() {
+                return fallback;
+            }
+            cc_limit_vertex(fallback, &edges, &faces).map_or(fallback, |x| x.0)
+        })
+        .collect()
+}
+
+/// Merges vertices closer than about `tol` (positions snapped to a `tol` grid; quad vertex ids are remapped, quad order and count
+/// stay). Meshes with duplicated seam vertices have open one-rings, which `limit_positions` cannot walk. Normals of merged
+/// vertices keep the first one. Pure, not wired.
+#[allow(dead_code)]
+fn weld_by_position(m: &Mesh, tol: f32) -> Mesh {
+    let t = tol.max(1e-9);
+    let mut ids: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let (mut pos, mut nrm) = (Vec::new(), Vec::new());
+    let map: Vec<u32> = m
+        .pos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let key = ((p.x / t).round() as i64, (p.y / t).round() as i64, (p.z / t).round() as i64);
+            *ids.entry(key).or_insert_with(|| {
+                pos.push(*p);
+                nrm.push(m.nrm.get(i).copied().unwrap_or(Vec3::Y));
+                (pos.len() - 1) as u32
+            })
+        })
+        .collect();
+    Mesh { pos, nrm, quads: m.quads.iter().map(|q| q.map(|v| map[v as usize])).collect() }
+}
+
+/// SAGE reference surface: the Catmull-Clark limit surface of quad `quad` of `m`, sampled through `depth` extra subdivision
+/// steps (clamped 0..=4): the quad's 4^depth descendants are laid on a uv lattice (corner 0 = (0,0), 1 = (1,0), 2 = (1,1),
+/// 3 = (0,1), as `quad_weights`) and the result is bilinear inside each descendant between the limit positions of its corners.
+/// Welds vertices closer than 1e-4 first (seam duplicates would leave open rings). Subdivides the whole mesh, so it is a
+/// measurement tool, not a runtime function (repeatable to float noise: `refine_mesh` sums in HashMap order). A bad quad index
+/// gives the origin.
+#[allow(dead_code)]
+fn limit_patch_reference(m: &Mesh, quad: usize, depth: u32) -> impl Fn((f32, f32)) -> Vec3 {
+    let depth = depth.min(4);
+    let mut cells: Vec<([(f32, f32); 4], [Vec3; 4])> = Vec::new();
+    if quad < m.quads.len() {
+        // each step multiplies the quad count by exactly 4, so this runs `depth` steps
+        let work = refine_mesh_to(weld_by_position(m, 1e-4), m.quads.len() << (2 * depth));
+        let lim = limit_positions(&work);
+        let mut uvs = vec![[(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]];
+        for _ in 0..depth {
+            let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+            uvs = uvs
+                .iter()
+                .flat_map(|c| {
+                    let f = ((c[0].0 + c[1].0 + c[2].0 + c[3].0) * 0.25, (c[0].1 + c[1].1 + c[2].1 + c[3].1) * 0.25);
+                    let (e01, e12, e23, e30) = (mid(c[0], c[1]), mid(c[1], c[2]), mid(c[2], c[3]), mid(c[3], c[0]));
+                    [[c[0], e01, f, e30], [c[1], e12, f, e01], [c[2], e23, f, e12], [c[3], e30, f, e23]]
+                })
+                .collect();
+        }
+        let n = 1usize << (2 * depth);
+        for (i, c) in uvs.into_iter().enumerate() {
+            let wq = work.quads[quad * n + i];
+            cells.push((c, wq.map(|v| lim[v as usize])));
+        }
+    }
+    move |(u, v): (f32, f32)| {
+        let (u, v) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        let mut best: Option<(f32, usize)> = None;
+        for (i, (c, _)) in cells.iter().enumerate() {
+            let (u0, u1) = (c.iter().map(|x| x.0).fold(f32::MAX, f32::min), c.iter().map(|x| x.0).fold(f32::MIN, f32::max));
+            let (v0, v1) = (c.iter().map(|x| x.1).fold(f32::MAX, f32::min), c.iter().map(|x| x.1).fold(f32::MIN, f32::max));
+            let miss = (u0 - u).max(u - u1).max(v0 - v).max(v - v1).max(0.0);
+            if best.map_or(true, |b| miss < b.0) {
+                best = Some((miss, i));
+            }
+        }
+        let Some((_, i)) = best else { return Vec3::ZERO };
+        let (c, p) = &cells[i];
+        let (u0, u1) = (c.iter().map(|x| x.0).fold(f32::MAX, f32::min), c.iter().map(|x| x.0).fold(f32::MIN, f32::max));
+        let (v0, v1) = (c.iter().map(|x| x.1).fold(f32::MAX, f32::min), c.iter().map(|x| x.1).fold(f32::MIN, f32::max));
+        let (fu, fv) = (((u - u0) / (u1 - u0).max(1e-12)).clamp(0.0, 1.0), ((v - v0) / (v1 - v0).max(1e-12)).clamp(0.0, 1.0));
+        // corner at (min u, min v) etc.
+        let at = |tu: f32, tv: f32| {
+            let k = (0..4).min_by(|&a, &b| ((c[a].0 - tu).abs() + (c[a].1 - tv).abs()).total_cmp(&((c[b].0 - tu).abs() + (c[b].1 - tv).abs()))).unwrap_or(0);
+            p[k]
+        };
+        let top = at(u0, v0).lerp(at(u1, v0), fu);
+        let bot = at(u0, v1).lerp(at(u1, v1), fu);
+        top.lerp(bot, fv)
+    }
 }
 
 /// CPU mirror of `patch_s` in src/common.wgsl: largest absolute component of the two diagonals.
@@ -9450,6 +9573,56 @@ mod stop_level_tests {
             assert_eq!(a, allocate_levels_capped(&p, budget, 0.8, 0.4, &caps));
         }
         assert_eq!(allocate_levels_capped(&p, 5_000.0, 0.8, 0.4, &[1, 2]), allocate_levels_floor(&p, 5_000.0, 0.8, 0.4, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod limit_reference_tests {
+    use super::sage_real_cage_tests::cage;
+    use super::*;
+
+    #[test]
+    fn corners_match_limit_of_cage_corners_at_every_depth() {
+        let m = cage(4, 0.2);
+        let w = weld_by_position(&m, 1e-4);
+        let base = limit_positions(&w);
+        assert!((0..w.pos.len()).all(|i| base[i] != w.pos[i]), "every vertex of the welded cage has a walkable ring");
+        for quad in [0usize, 17, 50] {
+            let q = w.quads[quad];
+            for depth in 0..=2 {
+                let f = limit_patch_reference(&m, quad, depth);
+                let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                for k in 0..4 {
+                    let want = base[q[k] as usize];
+                    let got = f(corners[k]);
+                    // the limit point of a vertex is the same at every depth only up to the subdivision of its neighbours: tolerance 1e-4
+                    // relative to the unit-size cage
+                    assert!(got.distance(want) < 1e-4 * 1.0 + 1e-4, "quad {quad} depth {depth} corner {k}: {got:?} vs {want:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeatable_finite_and_safe_for_bad_input() {
+        let m = cage(3, 0.0);
+        let a = limit_patch_reference(&m, 5, 2);
+        let b = limit_patch_reference(&m, 5, 2);
+        for (u, v) in [(0.3, 0.7), (0.5, 0.5), (1.2, -0.1)] {
+            // refine_mesh sums in HashMap order, so two runs agree to float noise, not bit for bit
+            assert!(a((u, v)).distance(b((u, v))) < 1e-6);
+            assert!(a((u, v)).is_finite());
+        }
+        assert_eq!(limit_patch_reference(&m, 100_000, 1)((0.5, 0.5)), Vec3::ZERO);
+        assert!(limit_patch_reference(&m, 0, 99)((0.5, 0.5)).is_finite());
+    }
+
+    #[test]
+    fn limit_of_a_sphere_cage_is_close_to_the_sphere_but_shrunk() {
+        let m = cage(8, 0.0);
+        let f = limit_patch_reference(&m, 10, 1);
+        let r = f((0.5, 0.5)).length();
+        assert!(r > 0.9 && r < 1.0, "{r}");
     }
 }
 
