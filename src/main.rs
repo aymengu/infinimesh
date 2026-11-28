@@ -1705,6 +1705,39 @@ fn eval_nrm_cpu(n: &[Vec3; 4], uv: (f32, f32)) -> Vec3 {
     (n[0] * w[0] + n[1] * w[1] + n[2] * w[2] + n[3] * w[3]).normalize()
 }
 
+/// Catmull-Clark limit point and normal of a vertex `v` with valence n = `edges.len()` (>= 3). `edges[i]` are the other ends of
+/// the n edges in order around the vertex, `faces[i]` is the corner opposite `v` of the quad between edge i and edge i+1
+/// (`faces.len() == n`). Position: standard limit stencil (n^2 v + 4 sum(E) + sum(F)) / (n (n + 5)). Normal: cross product of the
+/// cos/sin weighted tangent sums (edges weight 4, faces 1 / cos(pi/n) at the half angle), exact for n = 4 and an approximation
+/// for other valences. Returns None for bad input or a degenerate (zero) tangent. Own implementation, not wired.
+#[allow(dead_code)]
+fn cc_limit_vertex(v: Vec3, edges: &[Vec3], faces: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    let n = edges.len();
+    if n < 3 || faces.len() != n {
+        return None;
+    }
+    let nf = n as f32;
+    let (mut se, mut sf) = (Vec3::ZERO, Vec3::ZERO);
+    for i in 0..n {
+        se += edges[i];
+        sf += faces[i];
+    }
+    let pos = (v * (nf * nf) + se * 4.0 + sf) / (nf * (nf + 5.0));
+    let k = 1.0 / (std::f32::consts::PI / nf).cos();
+    let (mut t1, mut t2) = (Vec3::ZERO, Vec3::ZERO);
+    for i in 0..n {
+        let a = std::f32::consts::TAU * i as f32 / nf;
+        let h = std::f32::consts::TAU * (i as f32 + 0.5) / nf;
+        t1 += edges[i] * (4.0 * a.cos()) + faces[i] * (k * h.cos());
+        t2 += edges[i] * (4.0 * a.sin()) + faces[i] * (k * h.sin());
+    }
+    let nrm = t1.cross(t2);
+    if !(nrm.length() > 1e-12) || !nrm.is_finite() || !pos.is_finite() {
+        return None;
+    }
+    Some((pos, nrm.normalize()))
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -6921,5 +6954,51 @@ mod eval_pos_cpu_tests {
             let b = eval_pos_cpu(&q, &m, (1.0 - t, 0.0));
             assert!((a - b).length() < 1e-5, "t={t}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cc_limit_tests {
+    use super::*;
+
+    #[test]
+    fn regular_plane_vertex_stays_and_points_up() {
+        let v = Vec3::new(0.3, -0.2, 0.0);
+        let e = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y].map(|d| v + d);
+        let f = [Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0), Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0)].map(|d| v + d);
+        let (p, n) = cc_limit_vertex(v, &e, &f).unwrap();
+        assert!((p - v).length() < 1e-6);
+        assert!((n - Vec3::Z).length() < 1e-5, "{n:?}");
+    }
+
+    #[test]
+    fn cube_corner_limit_is_inside_and_on_the_diagonal() {
+        let v = Vec3::splat(1.0);
+        let e = [Vec3::new(-1.0, 1.0, 1.0), Vec3::new(1.0, -1.0, 1.0), Vec3::new(1.0, 1.0, -1.0)];
+        let f = [Vec3::new(-1.0, -1.0, 1.0), Vec3::new(1.0, -1.0, -1.0), Vec3::new(-1.0, 1.0, -1.0)];
+        let (p, n) = cc_limit_vertex(v, &e, &f).unwrap();
+        assert!(p.length() < v.length());
+        assert!((p - Vec3::splat(p.x)).length() < 1e-6);
+        assert!((p.x - 0.5).abs() < 1e-6);
+        assert!(n.dot(Vec3::ONE.normalize()).abs() > 0.999, "{n:?}");
+    }
+
+    #[test]
+    fn rotating_the_ring_does_not_change_the_position() {
+        let v = Vec3::ZERO;
+        let e = [Vec3::new(1.0, 0.1, 0.0), Vec3::new(0.0, 1.0, 0.3), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.2)];
+        let f = [Vec3::new(1.0, 1.0, 0.1), Vec3::new(-1.0, 1.0, 0.2), Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.4)];
+        let (p0, _) = cc_limit_vertex(v, &e, &f).unwrap();
+        let er = [e[1], e[2], e[3], e[0]];
+        let fr = [f[1], f[2], f[3], f[0]];
+        let (p1, _) = cc_limit_vertex(v, &er, &fr).unwrap();
+        assert!((p0 - p1).length() < 1e-6);
+    }
+
+    #[test]
+    fn bad_input_is_none() {
+        assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::X, Vec3::Y], &[Vec3::ONE, Vec3::ONE]).is_none());
+        assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::X; 3], &[Vec3::ONE; 2]).is_none());
+        assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::ZERO; 4], &[Vec3::ZERO; 4]).is_none());
     }
 }
