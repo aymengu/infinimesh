@@ -5071,3 +5071,44 @@ mod rebase_policy_tests {
         assert!(should_rebase(1.0, 1e-20));
     }
 }
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    fn cam(yaw: f32, pitch: f32, dist: f64) -> Camera {
+        Camera { target: Vec3::ZERO, yaw, pitch, dist }
+    }
+
+    #[test]
+    fn basis_is_orthonormal_over_pitch_range() {
+        for yi in 0..12 {
+            for pi in 0..=31 {
+                let pitch = -1.55 + pi as f32 * (3.1 / 31.0);
+                let c = cam(yi as f32 * 0.55, pitch, 1.0);
+                let (r, u) = c.basis();
+                let f = -c.dir();
+                assert!(r.is_finite() && u.is_finite(), "pitch {pitch}");
+                assert!((r.length() - 1.0).abs() < 1e-4 && (u.length() - 1.0).abs() < 1e-4);
+                assert!(r.dot(u).abs() < 1e-3 && r.dot(f).abs() < 1e-3 && u.dot(f).abs() < 1e-3, "pitch {pitch}");
+            }
+        }
+    }
+
+    #[test]
+    fn eye_distance_matches_dist() {
+        for e in -12..=1 {
+            let d = 10f64.powi(e);
+            let c = cam(0.6, 0.35, d);
+            let got = c.eye().length() as f64;
+            assert!((got - d).abs() <= d * 1e-5, "dist {d}: {got}");
+        }
+    }
+
+    #[test]
+    fn dir_is_unit() {
+        for pitch in [-1.55f32, 0.0, 0.35, 1.55] {
+            assert!((cam(2.0, pitch, 1.0).dir().length() - 1.0).abs() < 1e-5);
+        }
+    }
+}
