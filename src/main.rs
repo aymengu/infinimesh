@@ -1756,6 +1756,46 @@ fn unproject_depth(vp: Mat4, nx: f32, ny: f32, depth: f32) -> Option<Vec3> {
     Some((q.truncate() / q.w).as_vec3())
 }
 
+/// Pick id record for a future id render target (Rgba32Uint, not wired): [pid | level << 26, tx, ty, u8 | v8 << 8].
+/// pid has 26 bits, level <= SHADER_MAX_LEVEL (24, so 63 never occurs), tile coords 24 bits each, in-tile uv quantised to 8 bits.
+/// `PICK_NONE` (w0 all ones) means nothing was drawn. This is a different shape than the depth readback and gives the brush the
+/// hit patch directly, including on the displaced surface.
+#[allow(dead_code)]
+const PICK_NONE: [u32; 4] = [u32::MAX, 0, 0, 0];
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PickId {
+    pid: u32,
+    level: u32,
+    tx: u32,
+    ty: u32,
+    u8_: u32,
+    v8: u32,
+}
+
+#[allow(dead_code)]
+impl PickId {
+    fn pack(self) -> Option<[u32; 4]> {
+        if self.pid >= 1 << 26 || self.level > 24 || self.tx >= 1 << 24 || self.ty >= 1 << 24 || self.u8_ > 255 || self.v8 > 255 {
+            return None;
+        }
+        Some([self.pid | (self.level << 26), self.tx, self.ty, self.u8_ | (self.v8 << 8)])
+    }
+
+    fn unpack(w: [u32; 4]) -> Option<PickId> {
+        if w[0] == u32::MAX {
+            return None;
+        }
+        Some(PickId { pid: w[0] & 0x03FF_FFFF, level: w[0] >> 26, tx: w[1] & 0x00FF_FFFF, ty: w[2] & 0x00FF_FFFF, u8_: w[3] & 255, v8: (w[3] >> 8) & 255 })
+    }
+
+    /// In-tile uv from a float in [0,1], rounded to the nearest of 256 steps.
+    fn quantise(x: f32) -> u32 {
+        (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+    }
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -6075,6 +6115,32 @@ mod queue_wiring_tests {
         }
         assert_eq!(unproject_depth(vp, 0.0, 0.0, 0.0), None);
         assert_eq!(unproject_depth(vp, 0.0, 0.0, -1.0), None);
+    }
+
+    #[test]
+    fn pick_id_roundtrips_extremes_and_none_is_distinct() {
+        let max = PickId { pid: (1 << 26) - 1, level: 24, tx: (1 << 24) - 1, ty: (1 << 24) - 1, u8_: 255, v8: 255 };
+        let w = max.pack().unwrap();
+        assert_ne!(w[0], u32::MAX, "no real record may look like PICK_NONE");
+        assert_eq!(PickId::unpack(w), Some(max));
+        let zero = PickId { pid: 0, level: 0, tx: 0, ty: 0, u8_: 0, v8: 0 };
+        assert_eq!(PickId::unpack(zero.pack().unwrap()), Some(zero));
+        assert_eq!(PickId::unpack(PICK_NONE), None);
+        assert_eq!(PickId { pid: 1 << 26, ..zero }.pack(), None);
+        assert_eq!(PickId { level: 25, ..zero }.pack(), None);
+        assert_eq!(PickId { tx: 1 << 24, ..zero }.pack(), None);
+        assert_eq!(PickId { v8: 256, ..zero }.pack(), None);
+    }
+
+    #[test]
+    fn pick_uv_quantisation_error_is_within_one_step() {
+        for i in 0..=1000 {
+            let x = i as f32 / 1000.0;
+            let back = PickId::quantise(x) as f32 / 255.0;
+            assert!((back - x).abs() <= 0.5 / 255.0 + 1e-6, "{x}");
+        }
+        assert_eq!(PickId::quantise(-1.0), 0);
+        assert_eq!(PickId::quantise(2.0), 255);
     }
 
     #[test]
