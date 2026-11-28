@@ -166,5 +166,32 @@
    "docs/DECISIONS.md"
   ],
   "note": "mission section 9; identical conditions; never claim unmeasured gains"
+ },
+ {
+  "key": "sage-pop-audit",
+  "title": "SAGE bench: explain mode A pop=0 and make pop comparable across modes",
+  "dirs": [
+   "src/bench.rs",
+   "src/main.rs"
+  ],
+  "note": "DECISIONS bench run: A pop 0 uninvestigated; A refines hidden patches, B-F re-enter at level 0; area-weighted pop, tested"
+ },
+ {
+  "key": "sage-gpu-complexity",
+  "title": "SAGE: GPU per-patch complexity/importance pass (read-only stats, no behaviour change)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/main.rs"
+  ],
+  "note": "counts per level/importance bucket via existing STAT counters; no CPU readback in hot path"
+ },
+ {
+  "key": "sage-dashboard",
+  "title": "SAGE dashboard: heatmap display modes and per-patch inspector",
+  "dirs": [
+   "src/shader.wgsl",
+   "src/main.rs"
+  ],
+  "note": "display mode for error/importance/level; inspector explains priority terms of picked patch"
  }
 ]
