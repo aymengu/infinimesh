@@ -2721,6 +2721,9 @@ struct SageFrameMetrics {
     cache_hit: f32,
     cpu_ms: f64,
     gpu_ms: Option<f64>,
+    /// Level changes (|delta|, every patch weighs 1) summed over patches visible in BOTH this and the previous frame, so patches
+    /// entering or leaving the view do not count; 0 on the first frame. Last CSV column (`pop_vis`).
+    pop_vis: f32,
 }
 
 /// Replays one camera path (`frames[f]` = the patches of frame f, same quads in the same order every frame) through `mode` and
@@ -2731,6 +2734,7 @@ struct SageFrameMetrics {
 #[allow(dead_code)]
 fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig) -> Vec<SageFrameMetrics> {
     let mut prev: Vec<u32> = Vec::new();
+    let mut prev_vis: Vec<bool> = Vec::new();
     let mut hold = VisibleHold::default();
     let mut out = Vec::with_capacity(frames.len());
     for (f, all) in frames.iter().enumerate() {
@@ -2776,7 +2780,9 @@ fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], c
         } else {
             (0.0, 1.0)
         };
-        out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None });
+        let pop_vis = if prev.len() == full.len() && prev_vis.len() == full.len() { vis.iter().filter(|&&i| prev_vis[i]).map(|&i| (full[i] as i64 - prev[i] as i64).unsigned_abs() as f32).sum() } else { 0.0 };
+        out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None, pop_vis });
+        prev_vis = all.iter().map(|p| p.importance > 0.0).collect();
         prev = full;
     }
     out

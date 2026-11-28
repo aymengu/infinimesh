@@ -204,7 +204,7 @@ pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) ->
 }
 
 /// Column header of `bench_report_csv`.
-pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms";
+pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms,pop_vis";
 
 fn cell(v: f64, prec: usize) -> String {
     if v.is_finite() { format!("{v:.prec$}") } else { String::new() }
@@ -234,7 +234,7 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
     out.push('\n');
     for r in m {
         out += &format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{}\n",
             r.mode.key(),
             r.frame,
             cell(r.quads, 0),
@@ -242,7 +242,8 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
             cell(r.pop as f64, 6),
             cell(r.cache_hit as f64, 4),
             cell(r.cpu_ms, 4),
-            r.gpu_ms.map(|g| cell(g, 4)).unwrap_or_default()
+            r.gpu_ms.map(|g| cell(g, 4)).unwrap_or_default(),
+            cell(r.pop_vis as f64, 6)
         );
     }
     for mode in SageMode::ALL {
@@ -250,13 +251,14 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
         if rows.is_empty() {
             continue;
         }
-        let cols: [(Vec<f64>, usize); 6] = [
+        let cols: [(Vec<f64>, usize); 7] = [
             (rows.iter().map(|r| r.quads).collect(), 0),
             (rows.iter().map(|r| r.weighted_error).collect(), 6),
             (rows.iter().map(|r| r.pop as f64).collect(), 6),
             (rows.iter().map(|r| r.cache_hit as f64).collect(), 4),
             (rows.iter().map(|r| r.cpu_ms).collect(), 4),
             (rows.iter().filter_map(|r| r.gpu_ms).collect(), 4),
+            (rows.iter().map(|r| r.pop_vis as f64).collect(), 6),
         ];
         for (name, f) in [("mean", mean as fn(&[f64]) -> Option<f64>), ("p95", |v: &[f64]| percentile(v, 0.95))] {
             out += &format!("{},{}", mode.key(), name);
@@ -305,17 +307,17 @@ mod tests {
     #[test]
     fn bench_report_csv_exact() {
         assert_eq!(bench_report_csv(&[]), format!("{REPORT_HEADER}\n"));
-        let mk = |frame, quads, we, pop, ch, cpu, gpu| SageFrameMetrics { mode: SageMode::Original, frame, quads, weighted_error: we, pop, cache_hit: ch, cpu_ms: cpu, gpu_ms: gpu };
+        let mk = |frame, quads, we, pop, ch, cpu, gpu| SageFrameMetrics { mode: SageMode::Original, frame, quads, weighted_error: we, pop, cache_hit: ch, cpu_ms: cpu, gpu_ms: gpu, pop_vis: pop * 2.0 };
         let m = [mk(0, 100.0, 1.5, 0.0, 1.0, 2.0, None), mk(1, 200.0, 0.5, 0.25, 0.5, 4.0, Some(1.0))];
         let want = format!(
-            "{REPORT_HEADER}\nA,0,100,1.500000,0.000000,1.0000,2.0000,\nA,1,200,0.500000,0.250000,0.5000,4.0000,1.0000\nA,mean,150,1.000000,0.125000,0.7500,3.0000,1.0000\nA,p95,200,1.500000,0.250000,1.0000,4.0000,1.0000\n"
+            "{REPORT_HEADER}\nA,0,100,1.500000,0.000000,1.0000,2.0000,,0.000000\nA,1,200,0.500000,0.250000,0.5000,4.0000,1.0000,0.500000\nA,mean,150,1.000000,0.125000,0.7500,3.0000,1.0000,0.250000\nA,p95,200,1.500000,0.250000,1.0000,4.0000,1.0000,0.500000\n"
         );
         assert_eq!(bench_report_csv(&m), want);
         // non-finite is empty, no gpu measurement gives empty gpu summary
         let bad = [mk(0, 1.0, f64::NAN, 0.0, 1.0, 1.0, None)];
         let csv = bench_report_csv(&bad);
-        assert!(csv.contains("A,0,1,,0.000000,1.0000,1.0000,\n"), "{csv}");
-        assert!(csv.contains("A,mean,1,,0.000000,1.0000,1.0000,\n"), "{csv}");
+        assert!(csv.contains("A,0,1,,0.000000,1.0000,1.0000,,0.000000\n"), "{csv}");
+        assert!(csv.contains("A,mean,1,,0.000000,1.0000,1.0000,,0.000000\n"), "{csv}");
     }
 
     fn quad_mesh(z: f32, nz: f32) -> Mesh {
@@ -421,5 +423,22 @@ mod tests {
         let pop_a = |csv: &str| -> f64 { csv.lines().filter(|l| l.starts_with("A,") && !l.starts_with("A,mean") && !l.starts_with("A,p95")).filter_map(|l| l.split(',').nth(4)?.parse::<f64>().ok()).sum() };
         assert_eq!(pop_a(&run_bench_budget(&m, 20, 16.0)), 0.0);
         assert!(pop_a(&run_bench_budget(&m, 20, 24.0)) > 0.0);
+    }
+
+    #[test]
+    fn pop_vis_ignores_entering_patches() {
+        let info = crate::PatchSelfInfo { geom_err: 1.0, disp_max: 0.0, curvature: 0.1, uncertainty: 0, tile_state: 0, age_frames: 0 };
+        let p = |imp: f32, d: f32| SagePatch { info, importance: imp, distance: d };
+        // patch 0 visible in both frames and moves far -> level may change; patch 1 enters in frame 1 (importance 0 -> >0)
+        let frames = vec![vec![p(1.0, 1.0), p(0.0, 1.0)], vec![p(1.0, 8.0), p(1.0, 1.0)]];
+        let tabs = vec![vec![1.0f32; 6]; 2];
+        let cfg = SageRunConfig { budget: 40.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
+        let r = run_sage_path(SageMode::ImprovedLod, &frames, &tabs, &cfg);
+        assert_eq!(r[0].pop_vis, 0.0);
+        // pop counts the entering patch (0 -> level), pop_vis only patch 0
+        assert!(r[1].pop >= r[1].pop_vis);
+        assert!(r[1].pop_vis <= r[1].pop - 0.0);
+        let entering = r[1].pop - r[1].pop_vis;
+        assert!(entering > 0.0, "entering patch must be in pop but not in pop_vis: {r:?}");
     }
 }
