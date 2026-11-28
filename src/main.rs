@@ -1865,6 +1865,71 @@ fn dirty_word_spans(b: &DirtyBlocks) -> Vec<(u32, u32)> {
     out
 }
 
+/// One journalled tile: the word spans saved from it and the logical byte offset of its saved data in the journal pool.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct JournalEntry {
+    tile: u32,
+    spans: Vec<(u32, u32)>,
+    offset: u64,
+}
+
+/// Byte-budgeted undo journal (not wired; will replace the slot-count `UndoBook`). Offsets are logical and grow monotonically;
+/// the pool is a ring of `budget` bytes, so physical position is `offset % budget`.
+#[allow(dead_code)]
+struct JournalBook {
+    budget: u64,
+    stack: Vec<Vec<JournalEntry>>,
+    stroke: Vec<JournalEntry>,
+    stroke_bytes: u64,
+    used: u64,
+    next_offset: u64,
+}
+
+#[allow(dead_code)]
+impl JournalBook {
+    fn new(budget: u64) -> Self {
+        Self { budget, stack: Vec::new(), stroke: Vec::new(), stroke_bytes: 0, used: 0, next_offset: 0 }
+    }
+
+    fn entry_bytes(spans: &[(u32, u32)]) -> u64 {
+        spans.iter().map(|&(_, n)| n as u64 * 4).sum()
+    }
+
+    /// Adds a tile's pre-stroke spans to the current stroke. Older strokes are evicted until it fits; None (nothing recorded)
+    /// when the stroke alone would exceed the budget.
+    fn add(&mut self, tile: u32, spans: Vec<(u32, u32)>) -> Option<u64> {
+        let bytes = Self::entry_bytes(&spans);
+        if self.stroke_bytes + bytes > self.budget {
+            return None;
+        }
+        while self.used + bytes > self.budget && !self.stack.is_empty() {
+            let old = self.stack.remove(0);
+            self.used -= old.iter().map(|e| Self::entry_bytes(&e.spans)).sum::<u64>();
+        }
+        let offset = self.next_offset;
+        self.next_offset += bytes;
+        self.used += bytes;
+        self.stroke_bytes += bytes;
+        self.stroke.push(JournalEntry { tile, spans, offset });
+        Some(offset)
+    }
+
+    fn end_stroke(&mut self) {
+        if !self.stroke.is_empty() {
+            self.stack.push(std::mem::take(&mut self.stroke));
+        }
+        self.stroke_bytes = 0;
+    }
+
+    /// Pops the newest finished stroke; entries come back in the order they were added.
+    fn undo(&mut self) -> Vec<JournalEntry> {
+        let st = self.stack.pop().unwrap_or_default();
+        self.used -= st.iter().map(|e| Self::entry_bytes(&e.spans)).sum::<u64>();
+        st
+    }
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -6267,6 +6332,54 @@ mod queue_wiring_tests {
         let spans = dirty_word_spans(&b);
         let first = 33 / 2;
         assert!(spans.iter().any(|&(o, n)| o <= first && first < o + n), "word holding texel (0,1) is covered");
+    }
+
+    #[test]
+    fn journal_book_respects_budget_and_order() {
+        let mut j = JournalBook::new(100); // 25 words
+        assert_eq!(j.add(1, vec![(0, 10)]), Some(0));
+        assert_eq!(j.add(2, vec![(5, 5)]), Some(40));
+        j.end_stroke();
+        assert_eq!(j.add(3, vec![(0, 10)]), Some(60));
+        j.end_stroke();
+        assert_eq!(j.used, 100);
+        // a new stroke needing 40 bytes evicts the oldest stroke (60 bytes) first
+        assert!(j.add(4, vec![(0, 10)]).is_some());
+        assert!(j.used <= 100);
+        assert_eq!(j.stack.len(), 1, "oldest stroke evicted");
+        j.end_stroke();
+        let newest = j.undo();
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].tile, 4);
+        let older = j.undo();
+        assert_eq!(older[0].tile, 3);
+        assert!(j.undo().is_empty());
+        assert_eq!(j.used, 0);
+    }
+
+    #[test]
+    fn journal_book_refuses_a_stroke_larger_than_the_budget() {
+        let mut j = JournalBook::new(64);
+        assert!(j.add(1, vec![(0, 10)]).is_some());
+        assert_eq!(j.add(2, vec![(0, 10)]), None, "40 + 40 bytes in one stroke exceeds 64");
+        assert_eq!(j.stroke.len(), 1, "refused add records nothing");
+        let mut k = JournalBook::new(64);
+        assert_eq!(k.add(1, vec![(0, 17)]), None, "single entry bigger than budget");
+        assert_eq!(JournalBook::new(8).undo(), vec![]);
+        let mut e = JournalBook::new(100);
+        e.end_stroke();
+        assert!(e.undo().is_empty(), "empty strokes are not pushed");
+    }
+
+    #[test]
+    fn journal_book_keeps_the_newest_stroke_when_it_fits_alone() {
+        let mut j = JournalBook::new(100);
+        for t in 0..10 {
+            assert!(j.add(t, vec![(0, 20)]).is_some(), "stroke {t}");
+            j.end_stroke();
+        }
+        assert_eq!(j.undo()[0].tile, 9);
+        assert!(j.used <= 100);
     }
 
     #[test]
