@@ -10677,3 +10677,64 @@ mod split_uv_tests {
         }
     }
 }
+
+/// Deterministic edge table of a quad mesh. Returns (unique edges sorted by (min,max), edge id of each quad side
+/// `k` = edge (q[k], q[k+1]), number of incident quad sides per edge). Replaces HashMap iteration whose order is
+/// randomised per process.
+#[allow(dead_code)]
+fn quad_edge_table(quads: &[[u32; 4]]) -> (Vec<(u32, u32)>, Vec<[u32; 4]>, Vec<u8>) {
+    let mut keys: Vec<(u32, u32, u32)> = Vec::with_capacity(quads.len() * 4); // (min, max, quad*4+slot)
+    for (fi, q) in quads.iter().enumerate() {
+        for k in 0..4 {
+            let (a, b) = (q[k], q[(k + 1) % 4]);
+            keys.push((a.min(b), a.max(b), (fi * 4 + k) as u32));
+        }
+    }
+    keys.sort_unstable();
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut count: Vec<u8> = Vec::new();
+    let mut side = vec![[0u32; 4]; quads.len()];
+    for &(a, b, s) in &keys {
+        if edges.last() != Some(&(a, b)) {
+            edges.push((a, b));
+            count.push(0);
+        }
+        let id = edges.len() - 1;
+        count[id] = count[id].saturating_add(1);
+        side[(s / 4) as usize][(s % 4) as usize] = id as u32;
+    }
+    (edges, side, count)
+}
+
+#[cfg(test)]
+mod quad_edge_table_tests {
+    use super::*;
+
+    #[test]
+    fn quad_edge_table_closed_cube() {
+        // cube cage: 8 vertices, 6 quads, 12 edges, every edge shared by 2 quads
+        let q: Vec<[u32; 4]> = vec![[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]];
+        let (e, side, cnt) = quad_edge_table(&q);
+        assert_eq!(e.len(), 12);
+        assert_eq!(e.len(), 2 * q.len());
+        assert!(cnt.iter().all(|&c| c == 2));
+        assert!(e.windows(2).all(|w| w[0] < w[1]), "edges must be sorted and unique");
+        for (fi, qq) in q.iter().enumerate() {
+            for k in 0..4 {
+                let (a, b) = (qq[k], qq[(k + 1) % 4]);
+                assert_eq!(e[side[fi][k] as usize], (a.min(b), a.max(b)));
+            }
+        }
+        assert_eq!(quad_edge_table(&q), (e, side, cnt));
+    }
+
+    #[test]
+    fn quad_edge_table_open_grid_has_boundary() {
+        // 2x1 grid of quads: 6 vertices, 7 edges; 1 shared, 6 boundary
+        let q: Vec<[u32; 4]> = vec![[0, 1, 4, 3], [1, 2, 5, 4]];
+        let (e, _, cnt) = quad_edge_table(&q);
+        assert_eq!(e.len(), 7);
+        assert_eq!(cnt.iter().filter(|&&c| c == 2).count(), 1);
+        assert_eq!(cnt.iter().filter(|&&c| c == 1).count(), 6);
+    }
+}
