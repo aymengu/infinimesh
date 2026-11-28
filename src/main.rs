@@ -1559,6 +1559,54 @@ fn unpack_list_entry(v: [u32; 4]) -> ListEntry {
     }
 }
 
+/// Undo bookkeeping: a fixed pool of tile-copy slots, one stack entry per finished stroke.
+/// When the pool is empty the oldest stroke is evicted so the newest strokes stay undoable.
+struct UndoBook {
+    stack: Vec<Vec<(u32, u32)>>,
+    free: Vec<u32>,
+    stroke: Vec<(u32, u32)>,
+    seen: std::collections::HashSet<u32>,
+    cap: u32,
+}
+
+impl UndoBook {
+    fn new(cap: u32) -> Self {
+        Self { stack: Vec::new(), free: (0..cap).rev().collect(), stroke: Vec::new(), seen: Default::default(), cap }
+    }
+    fn clear(&mut self) {
+        *self = Self::new(self.cap);
+    }
+    fn in_stroke(&self) -> bool {
+        !self.seen.is_empty()
+    }
+    /// First touch of `tile` in this stroke: returns the slot its pre-stroke copy must be saved to (None if already saved or no slot).
+    fn touch(&mut self, tile: u32) -> Option<u32> {
+        if !self.seen.insert(tile) {
+            return None;
+        }
+        if self.free.is_empty() && !self.stack.is_empty() {
+            let old = self.stack.remove(0);
+            self.free.extend(old.into_iter().map(|(_, s)| s));
+        }
+        let slot = self.free.pop()?;
+        self.stroke.push((tile, slot));
+        Some(slot)
+    }
+    fn end_stroke(&mut self) {
+        if !self.stroke.is_empty() {
+            let st = std::mem::take(&mut self.stroke);
+            self.stack.push(st);
+        }
+        self.seen.clear();
+    }
+    /// Pops the newest stroke; its (tile, slot) pairs must be restored by the caller. Slots return to the pool.
+    fn undo(&mut self) -> Vec<(u32, u32)> {
+        let st = self.stack.pop().unwrap_or_default();
+        self.free.extend(st.iter().map(|&(_, s)| s));
+        st
+    }
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -2047,10 +2095,7 @@ struct State {
     pick_vp: Mat4,
     pick_px: (f32, f32),
     undo_buf: wgpu::Buffer,
-    undo_stack: Vec<Vec<(u32, u32)>>,
-    free_slots: Vec<u32>,
-    stroke_tiles: Vec<(u32, u32)>,
-    stroke_seen: std::collections::HashSet<u32>,
+    undo: UndoBook,
     pending_undo: Vec<(u32, u32)>,
     pending_restore: Vec<(u32, u32)>,
 
@@ -2565,10 +2610,7 @@ impl State {
             pick_vp: Mat4::IDENTITY,
             pick_px: (0.0, 0.0),
             undo_buf,
-            undo_stack: Vec::new(),
-            free_slots: (0..UNDO_SLOTS).rev().collect(),
-            stroke_tiles: Vec::new(),
-            stroke_seen: std::collections::HashSet::new(),
+            undo: UndoBook::new(UNDO_SLOTS),
             pending_undo: Vec::new(),
             pending_restore: Vec::new(),
             prev_vp: Mat4::IDENTITY,
@@ -3324,20 +3366,14 @@ impl State {
         self.hover = None;
     }
     fn clear_undo(&mut self) {
-        self.undo_stack.clear();
-        self.stroke_tiles.clear();
-        self.stroke_seen.clear();
+        self.undo.clear();
         self.pending_undo.clear();
         self.pending_restore.clear();
-        self.free_slots = (0..UNDO_SLOTS).rev().collect();
     }
 
     fn undo(&mut self) {
-        if let Some(stroke) = self.undo_stack.pop() {
-            for (tile, slot) in stroke {
-                self.pending_restore.push((tile, slot));
-                self.free_slots.push(slot);
-            }
+        for (tile, slot) in self.undo.undo() {
+            self.pending_restore.push((tile, slot));
         }
     }
     fn save_mpz(&mut self) {
@@ -3817,12 +3853,8 @@ impl State {
             self.queue.write_buffer(&self.mesh.ptable, 0, bytemuck::cast_slice(&self.page));
             self.clear_undo();
         }
-        if !(self.sculpt && self.left) && !self.stroke_seen.is_empty() {
-            if !self.stroke_tiles.is_empty() {
-                let st = std::mem::take(&mut self.stroke_tiles);
-                self.undo_stack.push(st);
-            }
-            self.stroke_seen.clear();
+        if !(self.sculpt && self.left) && self.undo.in_stroke() {
+            self.undo.end_stroke();
         }
         let mut brush_count = 0u32;
         if self.sculpt && self.left {
@@ -3851,17 +3883,8 @@ impl State {
                 list.retain(|&p| self.page[p as usize] != NO_TILE);
                 for &pid in &list {
                     let tile = self.page[pid as usize];
-                    if self.stroke_seen.insert(tile) {
-                        if self.free_slots.is_empty() && !self.undo_stack.is_empty() {
-                            let old = self.undo_stack.remove(0);
-                            for (_, sl) in old {
-                                self.free_slots.push(sl);
-                            }
-                        }
-                        if let Some(slot) = self.free_slots.pop() {
-                            self.stroke_tiles.push((tile, slot));
-                            self.pending_undo.push((tile, slot));
-                        }
+                    if let Some(slot) = self.undo.touch(tile) {
+                        self.pending_undo.push((tile, slot));
                     }
                 }
                 if !list.is_empty() {
@@ -4869,5 +4892,73 @@ mod list_pack_tests {
         for t in [">> 26u", ">> 16u) & 63u", ">> 22u) & 31u", ">> 27u", "0x3FFFFFFu"] {
             assert!(rend.contains(t), "shader.wgsl lost `{t}`");
         }
+    }
+}
+
+#[cfg(test)]
+mod undo_book_tests {
+    use super::*;
+
+    fn stroke(b: &mut UndoBook, tiles: &[u32]) {
+        for &t in tiles {
+            b.touch(t);
+        }
+        b.end_stroke();
+    }
+
+    fn all_slots(b: &UndoBook) -> Vec<u32> {
+        let mut v: Vec<u32> = b.free.clone();
+        v.extend(b.stack.iter().flatten().map(|&(_, s)| s));
+        v.extend(b.stroke.iter().map(|&(_, s)| s));
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn tile_saved_once_per_stroke() {
+        let mut b = UndoBook::new(8);
+        assert!(b.touch(5).is_some());
+        assert!(b.touch(5).is_none());
+        b.end_stroke();
+        assert!(b.touch(5).is_some());
+    }
+
+    #[test]
+    fn oldest_stroke_evicted_when_slots_run_out() {
+        let mut b = UndoBook::new(4);
+        stroke(&mut b, &[1, 2]);
+        stroke(&mut b, &[3, 4]);
+        stroke(&mut b, &[5, 6]);
+        assert_eq!(b.stack.len(), 2);
+        let newest = b.undo();
+        assert_eq!(newest.iter().map(|p| p.0).collect::<Vec<_>>(), vec![5, 6]);
+        let next = b.undo();
+        assert_eq!(next.iter().map(|p| p.0).collect::<Vec<_>>(), vec![3, 4]);
+        assert!(b.undo().is_empty());
+    }
+
+    #[test]
+    fn slots_are_never_lost_or_duplicated() {
+        let mut b = UndoBook::new(16);
+        for i in 0..200u32 {
+            let tiles: Vec<u32> = (0..(i % 5 + 1)).map(|k| i * 7 + k).collect();
+            stroke(&mut b, &tiles);
+            if i % 3 == 0 {
+                b.undo();
+            }
+            assert_eq!(all_slots(&b), (0..16).collect::<Vec<_>>(), "iteration {i}");
+        }
+        b.clear();
+        assert_eq!(all_slots(&b), (0..16).collect::<Vec<_>>());
+        assert!(b.stack.is_empty() && !b.in_stroke());
+    }
+
+    #[test]
+    fn single_stroke_larger_than_pool_keeps_what_fits() {
+        let mut b = UndoBook::new(3);
+        let saved = (0..10u32).filter(|&t| b.touch(t).is_some()).count();
+        assert_eq!(saved, 3);
+        b.end_stroke();
+        assert_eq!(b.undo().len(), 3);
     }
 }
