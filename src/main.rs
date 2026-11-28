@@ -2903,6 +2903,18 @@ fn entry_prev(prev: &[u32], was_live: &[bool], target: &[u32]) -> Vec<u32> {
     prev.iter().zip(was_live).zip(target).map(|((&p, &w), &t)| if w { p } else { t }).collect()
 }
 
+/// Allocator levels -> per-patch cap words for the cull shader (`caps[pid]`, a level L means at most 4^L quads for the patch, the
+/// same unit as `lmax` = total quadtree depth d + lt). Visible patches (`visible[i]`) get their level clamped to
+/// `SHADER_MAX_LEVEL`; hidden patches, and a `visible` slice of a different length, get `u32::MAX` = no cap, so the original
+/// cull decides. Pure; the fill that uploads it is wired separately.
+#[allow(dead_code)]
+fn caps_from_levels(levels: &[u32], visible: &[bool]) -> Vec<u32> {
+    if levels.len() != visible.len() {
+        return vec![u32::MAX; levels.len()];
+    }
+    levels.iter().zip(visible).map(|(&l, &v)| if v { l.min(SHADER_MAX_LEVEL as u32) } else { u32::MAX }).collect()
+}
+
 /// State of `hold_visible`: the last visible importance of each patch and the frames since it was visible.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
@@ -11689,6 +11701,15 @@ mod sage_entry_lag_tests {
         let tabs = vec![(0..=5).map(|l| 0.5f32.powi(l)).collect::<Vec<f32>>(); 2];
         let cfg = SageRunConfig { budget: 4.0 * level_quads(3), decay: 0.5, floor_frac: 0.0, px_per_unit: 400.0, min_px: 0.0, max_step: 1, hold_frames: 0 };
         (frames, tabs, cfg)
+    }
+
+    #[test]
+    fn caps_from_levels_maps_visible_and_leaves_hidden_uncapped() {
+        assert!(caps_from_levels(&[], &[]).is_empty());
+        assert_eq!(caps_from_levels(&[3, 5, 99], &[true, false, true]), vec![3, u32::MAX, SHADER_MAX_LEVEL as u32]);
+        // length mismatch: nothing is capped
+        assert_eq!(caps_from_levels(&[3, 4], &[true]), vec![u32::MAX, u32::MAX]);
+        assert_eq!(caps_from_levels(&[0], &[true]), vec![0]);
     }
 
     #[test]
