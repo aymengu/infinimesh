@@ -8621,3 +8621,123 @@ mod frame_plan_tests {
         assert_eq!(a.levels, allocate_levels_stable(&prev, &p, 20_000.0, 1));
     }
 }
+
+/// SAGE evaluation scene kinds (phase 1 synthetic suite).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum SceneKind {
+    Uniform,
+    SilhouetteHeavy,
+    FarClutter,
+    FastMotion,
+}
+
+/// Deterministic synthetic scene of `n` patches. Importance comes from `visual_importance` (area from distance, silhouette,
+/// curvature, motion, centre) so the suite exercises the real formula, errors follow the kind.
+#[cfg(test)]
+fn synthetic_scene(kind: SceneKind, n: usize, seed: u64) -> Vec<SagePatch> {
+    let mut s = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+    let mut r = move || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 33) as f32) / (1u64 << 31) as f32
+    };
+    (0..n)
+        .map(|_| {
+            let far = matches!(kind, SceneKind::FarClutter) && r() < 0.7;
+            let distance = if far { 50.0 + 150.0 * r() } else { 1.0 + 59.0 * r() };
+            let silhouette = if matches!(kind, SceneKind::SilhouetteHeavy) { if r() < 0.15 { 1.0 } else { 0.0 } } else { r() };
+            let curvature = r();
+            let motion = if matches!(kind, SceneKind::FastMotion) { 60.0 + 180.0 * r() } else { 8.0 * r() };
+            let mut err = 0.05 + 4.0 * r() * r();
+            if matches!(kind, SceneKind::SilhouetteHeavy) && silhouette > 0.5 {
+                err *= 2.0;
+            }
+            if far {
+                err *= 1.5;
+            }
+            SagePatch {
+                info: PatchSelfInfo { geom_err: err, disp_max: 0.0, curvature, uncertainty: 0, tile_state: 1, age_frames: 0 },
+                importance: visual_importance(4000.0 / (distance * distance), silhouette, curvature, motion, r()),
+                distance,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct SageReport {
+    err_alloc: f64,
+    err_baseline: f64,
+    err_stable: f64,
+    quads_alloc: f64,
+    quads_baseline: f64,
+    pop_plain: f64,
+    pop_stable: f64,
+}
+
+/// Runs 40 frames of slow camera drift over `synthetic_scene(kind, 400, 11)` and sums error, peak quads and popping.
+#[cfg(test)]
+fn evaluate_scene(kind: SceneKind, budget: f64) -> SageReport {
+    let base = synthetic_scene(kind, 400, 11);
+    let mut r = SageReport { err_alloc: 0.0, err_baseline: 0.0, err_stable: 0.0, quads_alloc: 0.0, quads_baseline: 0.0, pop_plain: 0.0, pop_stable: 0.0 };
+    let (mut prev_plain, mut prev_stable): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
+    for t in 0..40 {
+        let f: Vec<SagePatch> = base
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ph = i as f32 * 0.37 + t as f32 * 0.05;
+                SagePatch { distance: p.distance * (1.0 + 0.1 * ph.sin()), importance: (p.importance * (1.0 + 0.6 * (ph * 3.1).cos())).clamp(0.0, 1.0), ..*p }
+            })
+            .collect();
+        let areas: Vec<f32> = f.iter().map(|p| 4000.0 / (p.distance * p.distance)).collect();
+        let plain = allocate_levels(&f, budget);
+        let dist = distance_lod_levels(&f, budget);
+        let stab = allocate_levels_stable(&prev_stable, &f, budget, 1);
+        r.err_alloc += weighted_error(&f, &plain);
+        r.err_baseline += weighted_error(&f, &dist);
+        r.err_stable += weighted_error(&f, &stab);
+        r.quads_alloc = r.quads_alloc.max(levels_quads(&plain));
+        r.quads_baseline = r.quads_baseline.max(levels_quads(&dist));
+        if t > 0 {
+            r.pop_plain += pop_score(&prev_plain, &plain, &areas) as f64;
+            r.pop_stable += pop_score(&prev_stable, &stab, &areas) as f64;
+        }
+        prev_plain = plain;
+        prev_stable = stab;
+    }
+    r
+}
+
+#[cfg(test)]
+mod sage_suite_tests {
+    use super::*;
+
+    #[test]
+    fn allocator_and_stability_hold_on_every_scene_kind() {
+        eprintln!("kind budget | err_alloc err_base err_stable | quads_alloc quads_base | pop_plain pop_stable");
+        for kind in [SceneKind::Uniform, SceneKind::SilhouetteHeavy, SceneKind::FarClutter, SceneKind::FastMotion] {
+            for budget in [2_000.0, 20_000.0, 200_000.0] {
+                let r = evaluate_scene(kind, budget);
+                eprintln!(
+                    "{:?} {budget} | {:.1} {:.1} {:.1} | {} {} | {:.0} {:.0}",
+                    kind, r.err_alloc, r.err_baseline, r.err_stable, r.quads_alloc, r.quads_baseline, r.pop_plain, r.pop_stable
+                );
+                assert!(r.err_alloc <= r.err_baseline + 1e-9, "{kind:?} {budget}: alloc error above baseline");
+                assert!(r.quads_alloc <= budget && r.quads_baseline <= budget);
+                assert!(r.pop_stable <= r.pop_plain, "{kind:?} {budget}: stable pops more");
+                assert!(r.err_stable <= r.err_alloc * 1.10 + 1e-9, "{kind:?} {budget}: stable error above +10%");
+            }
+        }
+    }
+
+    #[test]
+    fn scenes_are_deterministic_and_distinct() {
+        let a = synthetic_scene(SceneKind::Uniform, 50, 1);
+        let b = synthetic_scene(SceneKind::Uniform, 50, 1);
+        assert!(a.iter().zip(&b).all(|(x, y)| x.distance == y.distance && x.importance == y.importance));
+        let c = synthetic_scene(SceneKind::FarClutter, 50, 1);
+        assert!(a.iter().zip(&c).any(|(x, y)| x.distance != y.distance));
+    }
+}
