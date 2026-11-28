@@ -201,5 +201,22 @@
    "src/main.rs"
   ],
   "note": "DECISIONS close-up: E/F use 66-80% of B's quads with 3-5x higher px error; try max_step by growth rate, equal-quads comparison vs B"
+ },
+ {
+  "key": "sage-f-vs-d",
+  "title": "SAGE mode F adds nothing over D after the lag fix: find a regime where temporal control helps",
+  "dirs": [
+   "src/main.rs",
+   "src/bench.rs"
+  ],
+  "note": "DECISIONS #324: F ~ D on the close-up cube (same pop_vis at budget 24). Sweep camera speed (frames per orbit) and max_step, report pop_vis and error at equal quads vs B; a non-cube model."
+ },
+ {
+  "key": "sage-bench-models",
+  "title": "SAGE bench on a second model (sphere and bumpy cage) and repeat runs",
+  "dirs": [
+   "src/bench.rs"
+  ],
+  "note": "all measured results come from one unit cube and one run; add generated sphere/bumpy OBJ inputs and a multi-run spread so conclusions do not rest on one scene"
  }
 ]
