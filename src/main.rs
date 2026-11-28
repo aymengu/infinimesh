@@ -503,6 +503,8 @@ struct MeshGpu {
     disp: wgpu::Buffer,
     dmax: wgpu::Buffer,
     lists: wgpu::Buffer,
+    lists2: wgpu::Buffer,
+    hz_rej: wgpu::Buffer,
     plist: wgpu::Buffer,
     ptable: wgpu::Buffer,
     max_tiles: u32,
@@ -618,6 +620,32 @@ fn face_sums(pos: &[Vec3], quads: &[[u32; 4]]) -> Vec<Vec3> {
 }
 
 
+/// Two-phase Hi-Z buffer sizes in bytes: (lists2, hz_rej). Disabled gives 16-byte placeholders that keep the bind group valid
+/// (the shader bounds-checks every write); enabled mirrors `lists` (levels x list_cap x 16) and one u32 per patch.
+fn phase2_sizes(patch_count: u32, list_cap: u32, enabled: bool) -> (u64, u64) {
+    if !enabled {
+        return (16, 16);
+    }
+    ((NL as u64 * list_cap as u64 * 16).max(16), (patch_count as u64 * 4).max(16))
+}
+
+fn alloc_phase2(device: &wgpu::Device, patch_count: u32, list_cap: u32, enabled: bool) -> (wgpu::Buffer, wgpu::Buffer) {
+    let (lb, rb) = phase2_sizes(patch_count, list_cap, enabled);
+    let lists2 = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lists2"),
+        size: lb,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let hz_rej = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hz_rej"),
+        size: rb,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    (lists2, hz_rej)
+}
+
 fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
     let pc = mesh.quads.len() as u32;
     let lim = device.limits();
@@ -673,6 +701,7 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    let (lists2, hz_rej) = alloc_phase2(device, pc, list_cap, false);
     let plist = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("plist"),
         size: pc as u64 * 4,
@@ -705,6 +734,8 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Result<MeshGpu, String> {
         disp,
         dmax,
         lists,
+        lists2,
+        hz_rej,
         plist,
         ptable,
         max_tiles,
@@ -2142,9 +2173,7 @@ struct State {
     cs_expand: wgpu::ComputePipeline,
     cs_drain: wgpu::ComputePipeline,
     q_ctl: wgpu::Buffer,
-    hz_rej: wgpu::Buffer,
-    lists2_dummy: wgpu::Buffer,
-    args2_dummy: wgpu::Buffer,
+    args2_buf: wgpu::Buffer,
     q_disp: wgpu::Buffer,
     q_nodes: [wgpu::Buffer; 2],
     q_cap: u32,
@@ -2583,25 +2612,19 @@ impl State {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         });
+        let args2_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("args2"),
+            contents: bytemuck::cast_slice(&args_init),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
         let q_ctl = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qctl"),
             size: 32,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let hz_rej = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hz_rej"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let [lists2_dummy, args2_dummy] = ["lists2_off", "args2_off"].map(|label| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
         });
         let q_disp = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qdisp"),
@@ -2704,9 +2727,7 @@ impl State {
             cs_expand,
             cs_drain,
             q_ctl,
-            hz_rej,
-            lists2_dummy,
-            args2_dummy,
+            args2_buf,
             q_disp,
             q_nodes,
             q_cap: 0,
@@ -2894,9 +2915,9 @@ impl State {
                 wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[0].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[1].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 13, resource: self.lists2_dummy.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 14, resource: self.args2_dummy.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
             ],
         }));
         self.cull_bg_b = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2915,9 +2936,9 @@ impl State {
                 wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[1].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[0].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 13, resource: self.lists2_dummy.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 14, resource: self.args2_dummy.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
             ],
         }));
         self.brush_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5705,6 +5726,17 @@ mod queue_wiring_tests {
         assert_eq!(queue_rounds(TILE_LEVEL + 3), 4);
         assert_eq!(queue_rounds(99), QUEUE_ROUNDS_MAX);
         assert_eq!(QUEUE_ROUNDS_MAX as usize, SHADER_MAX_LEVEL - TILE_LEVEL + 1);
+    }
+
+    #[test]
+    fn phase2_sizes_cover_zero_and_large_patch_counts() {
+        assert_eq!(phase2_sizes(0, 0, true), (16, 16), "empty mesh keeps valid non-zero buffers");
+        assert_eq!(phase2_sizes(1_000_000, 1 << 20, false), (16, 16), "disabled costs nothing");
+        let (l, r) = phase2_sizes(0, LIST_CAP, true);
+        assert_eq!((l, r), (NL as u64 * LIST_CAP as u64 * 16, 16));
+        let (l, r) = phase2_sizes(u32::MAX, u32::MAX, true);
+        assert_eq!(l, NL as u64 * u32::MAX as u64 * 16, "no u32 overflow for huge counts");
+        assert_eq!(r, u32::MAX as u64 * 4);
     }
 
     #[test]
