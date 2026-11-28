@@ -7,3 +7,4 @@ Format: date - decision - why - author.
 - 2026-11-28 - Single crate. New code goes in new modules; `src/main.rs` (~6000 lines) is split first (roadmap key `modularize`). - claude-setup
 - 2026-11-28 - CI has no GPU: WGSL files are validated with naga in `tests/shaders.rs` (dev-dependency `naga`, same version family as wgpu 22.1). - claude-setup
 - 2026-11-28 - Project name: infinimesh (previously mega-poly; strings still use the old name until roadmap key `rename`). - owner
+- 2026-11-28 - Blender live link and the Blender add-on are removed and must not be reintroduced; no Blender code is read, ported or copied. - owner
