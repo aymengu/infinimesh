@@ -1530,6 +1530,7 @@ enum Action {
     ToggleVsync,
     ToggleCtrlV2,
     ToggleBlend025,
+    CycleSageMode,
     ToggleCull,
     CycleBrush,
     ToggleFollow,
@@ -2659,6 +2660,35 @@ impl SageMode {
     #[allow(dead_code)]
     fn label(self) -> &'static str {
         ["original", "improved LOD", "self-describing", "perceptual", "temporal", "full SAGE"][SageMode::ALL.iter().position(|&m| m == self).unwrap_or(0)]
+    }
+}
+
+/// Next mode in A..F order, wrapping F -> A.
+fn next_mode(m: SageMode) -> SageMode {
+    let i = SageMode::ALL.iter().position(|&x| x == m).unwrap_or(0);
+    SageMode::ALL[(i + 1) % SageMode::ALL.len()]
+}
+
+/// HUD text for the selected mode, e.g. `SAGE A: original (M)`.
+fn sage_mode_hud_line(m: SageMode) -> String {
+    format!("SAGE {}: {} (M)", m.key(), m.label())
+}
+
+#[cfg(test)]
+mod sage_mode_switch_tests {
+    use super::*;
+
+    #[test]
+    fn next_mode_cycles_all_six_and_wraps() {
+        let mut m = SageMode::Original;
+        let mut seen = vec![m];
+        for _ in 0..5 {
+            m = next_mode(m);
+            seen.push(m);
+        }
+        assert_eq!(seen, SageMode::ALL.to_vec());
+        assert_eq!(next_mode(m), SageMode::Original);
+        assert_eq!(sage_mode_hud_line(SageMode::Full), "SAGE F: full SAGE (M)");
     }
 }
 
@@ -4041,6 +4071,8 @@ struct State {
     phase2: bool,
     phase2_stats: [u32; 2],
     ctrl_v2: bool,
+    /// Selected SAGE experiment mode (key M). Only labels the HUD and the bench for now: the renderer does not use it yet.
+    sage_mode: SageMode,
     /// SAGE: draw patches with blend 0.25 instead of 0.75 (default off)
     blend_low: bool,
     ctrl_dq: f64,
@@ -4620,6 +4652,7 @@ impl State {
             phase2: false,
             phase2_stats: [0; 2],
             ctrl_v2: false,
+            sage_mode: SageMode::Original,
             blend_low: false,
             ctrl_dq: 0.0,
             ctrl_step: 0.0,
@@ -5892,6 +5925,7 @@ impl State {
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
             Action::ToggleCtrlV2 => self.ctrl_v2 = !self.ctrl_v2,
             Action::ToggleBlend025 => self.blend_low = !self.blend_low,
+            Action::CycleSageMode => self.sage_mode = next_mode(self.sage_mode),
             Action::TogglePhase2 => {
                 self.phase2 = !self.phase2;
                 self.rebuild_bgs();
@@ -6311,7 +6345,7 @@ impl State {
             let hw = vw_l.min(280.0);
             let x0 = vx_l;
             let y0 = vy_l;
-            let hud_h = 279.0f32;
+            let hud_h = 297.0f32;
             ui.fill(x0, y0, hw, hud_h, 0x141517, 0.94);
             ui.fill(x0 + hw - 1.0, y0, 1.0, hud_h, brd, 1.0);
             ui.fill(x0, y0 + hud_h - 1.0, hw, 1.0, brd, 1.0);
@@ -6348,6 +6382,8 @@ impl State {
             ui.textc(px, y + 7.0, 10.0, &encode_hud_line(&self.pass_times), dim);
             y += 18.0;
             ui.textc(px, y + 7.0, 10.0, &gpu_hud_line(self.gpu_timer.as_ref().and_then(|t| t.last)), dim);
+            y += 18.0;
+            ui.textc(px, y + 7.0, 10.0, &sage_mode_hud_line(self.sage_mode), dim);
         }
 
         // view mode switcher
@@ -7020,6 +7056,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyD => s.apply(Action::ToggleNoise),
                         KeyCode::KeyV => s.apply(Action::ToggleVsync),
                         KeyCode::KeyK => s.apply(Action::ToggleCtrlV2),
+                        KeyCode::KeyM => s.apply(Action::CycleSageMode),
                         KeyCode::KeyJ => s.apply(Action::ToggleBlend025),
                         KeyCode::KeyC => s.apply(Action::ToggleCull),
                         KeyCode::KeyR => s.cam = Camera::new(),
