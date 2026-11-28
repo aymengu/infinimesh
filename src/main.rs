@@ -2288,6 +2288,57 @@ fn allocate_levels_floor(patches: &[SagePatch], quad_budget: f64, decay: f32, fl
     levels
 }
 
+/// SAGE stop rule: smallest level `l` whose next refinement step removes at most `min_px` pixels of error, i.e.
+/// `(err(l) - err(l+1)) * px_per_unit <= min_px` on the floored model (`geom_err_with_floor`). Capped at `TILE_LEVEL`; 0 for zero
+/// error or a full floor (`floor_frac` 1). A non-finite `px_per_unit` counts as 0, a NaN `min_px` as 0.
+/// Larger `min_px` never gives a larger level. Not wired.
+#[allow(dead_code)]
+fn stop_level(info: &PatchSelfInfo, decay: f32, floor_frac: f32, px_per_unit: f32, min_px: f32) -> u32 {
+    let k = if px_per_unit.is_finite() { px_per_unit.max(0.0) } else { 0.0 };
+    let m = if min_px.is_nan() { 0.0 } else { min_px };
+    for l in 0..TILE_LEVEL as u32 {
+        let gain = (geom_err_with_floor(info, l, decay, floor_frac) - geom_err_with_floor(info, l + 1, decay, floor_frac)) * k;
+        if gain <= m {
+            return l;
+        }
+    }
+    TILE_LEVEL as u32
+}
+
+/// `allocate_levels_floor` (min_gain 0) with a per-patch level cap (`caps[i]`, clamped to `TILE_LEVEL`; a `caps` of another length
+/// than `patches` means no caps). With every cap at `TILE_LEVEL` the result equals `allocate_levels_floor(.., 0.0)`. Budget is a
+/// hard limit. Deterministic. Not wired.
+#[allow(dead_code)]
+fn allocate_levels_capped(patches: &[SagePatch], quad_budget: f64, decay: f32, floor_frac: f32, caps: &[u32]) -> Vec<u32> {
+    let cap = |i: usize| if caps.len() == patches.len() { caps[i].min(TILE_LEVEL as u32) } else { TILE_LEVEL as u32 };
+    let mut levels = vec![0u32; patches.len()];
+    let mut used = patches.len() as f64;
+    let mut heap = std::collections::BinaryHeap::new();
+    let push = |heap: &mut std::collections::BinaryHeap<RefineStep>, idx: usize, level: u32| {
+        if level < cap(idx) {
+            let p = &patches[idx];
+            let w = if p.importance.is_finite() { p.importance.max(0.0) } else { 0.0 };
+            let gain = w * (geom_err_with_floor(&p.info, level, decay, floor_frac) - geom_err_with_floor(&p.info, level + 1, decay, floor_frac));
+            let utility = gain as f64 / (level_quads(level + 1) - level_quads(level));
+            if utility > 0.0 {
+                heap.push(RefineStep { utility, idx, level });
+            }
+        }
+    };
+    for i in 0..patches.len() {
+        push(&mut heap, i, 0);
+    }
+    while let Some(s) = heap.pop() {
+        let extra = level_quads(s.level + 1) - level_quads(s.level);
+        if used + extra <= quad_budget {
+            used += extra;
+            levels[s.idx] = s.level + 1;
+            push(&mut heap, s.idx, s.level + 1);
+        }
+    }
+    levels
+}
+
 /// Baseline: classic distance LOD. Level = floor(s - log2(distance)) clamped to 0..=TILE_LEVEL, with one global offset `s`
 /// chosen (bisection) as the largest that still fits `quad_budget`. Uses distance only, ignores importance and error.
 /// Non-finite distance counts as infinitely far (level 0); distance below 1e-6 is clamped to 1e-6.
@@ -9356,6 +9407,49 @@ mod floor_allocator_tests {
             }
         }
         assert!(allocate_levels_floor(&p, 1e12, 0.5, 1.0, 0.0).iter().all(|&l| l == 0), "full floor leaves nothing to remove");
+    }
+}
+
+#[cfg(test)]
+mod stop_level_tests {
+    use super::*;
+
+    fn info(e: f32) -> PatchSelfInfo {
+        PatchSelfInfo { geom_err: e, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 }
+    }
+
+    fn scene(n: usize) -> Vec<SagePatch> {
+        (0..n).map(|i| SagePatch { info: info(0.1 + 0.37 * (i % 7) as f32), importance: 0.1 + 0.13 * (i % 5) as f32, distance: 1.0 + i as f32 }).collect()
+    }
+
+    #[test]
+    fn monotone_bounded_and_degenerate_cases() {
+        let i = info(2.0);
+        let mut prev = u32::MAX;
+        for m in [0.0, 0.001, 0.01, 0.1, 1.0, 10.0] {
+            let l = stop_level(&i, 0.5, 0.0, 100.0, m);
+            assert!(l <= prev && l <= TILE_LEVEL as u32);
+            prev = l;
+        }
+        assert_eq!(stop_level(&info(0.0), 0.5, 0.0, 100.0, 0.0), 0);
+        assert_eq!(stop_level(&i, 0.5, 1.0, 100.0, 0.0), 0);
+        assert_eq!(stop_level(&i, 0.5, 0.0, 100.0, f32::NAN), stop_level(&i, 0.5, 0.0, 100.0, 0.0));
+        assert_eq!(stop_level(&info(1e9), 0.9, 0.0, 1.0, 1e-6), TILE_LEVEL as u32);
+    }
+
+    #[test]
+    fn full_caps_equal_floor_allocator_and_budget_holds() {
+        let p = scene(120);
+        let full = vec![TILE_LEVEL as u32; p.len()];
+        for budget in [200.0, 5_000.0, 300_000.0] {
+            assert_eq!(allocate_levels_capped(&p, budget, 0.8, 0.4, &full), allocate_levels_floor(&p, budget, 0.8, 0.4, 0.0));
+            let caps: Vec<u32> = p.iter().map(|x| stop_level(&x.info, 0.8, 0.4, 50.0, 0.05)).collect();
+            let a = allocate_levels_capped(&p, budget, 0.8, 0.4, &caps);
+            assert!(levels_quads(&a) <= budget.max(p.len() as f64));
+            assert!(a.iter().zip(&caps).all(|(l, c)| l <= c));
+            assert_eq!(a, allocate_levels_capped(&p, budget, 0.8, 0.4, &caps));
+        }
+        assert_eq!(allocate_levels_capped(&p, 5_000.0, 0.8, 0.4, &[1, 2]), allocate_levels_floor(&p, 5_000.0, 0.8, 0.4, 0.0));
     }
 }
 
