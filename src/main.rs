@@ -1746,6 +1746,16 @@ impl TileLru {
     }
 }
 
+/// World position of a depth-buffer sample: NDC (nx, ny) and reverse-Z depth through the f64 inverse of `vp`.
+/// None when nothing was drawn there (depth <= 0).
+fn unproject_depth(vp: Mat4, nx: f32, ny: f32, depth: f32) -> Option<Vec3> {
+    if depth <= 0.0 {
+        return None;
+    }
+    let q = vp.as_dmat4().inverse() * glam::DVec4::new(nx as f64, ny as f64, depth as f64, 1.0);
+    Some((q.truncate() / q.w).as_vec3())
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -3990,8 +4000,7 @@ impl State {
         }
         let nx = (px.floor() + 0.5 - self.vrect.0) / self.vrect.2 * 2.0 - 1.0;
         let ny = 1.0 - (py.floor() + 0.5 - self.vrect.1) / self.vrect.3 * 2.0;
-        let q = self.prev_vp.as_dmat4().inverse() * glam::DVec4::new(nx as f64, ny as f64, dv as f64, 1.0);
-        Some((q.truncate() / q.w).as_vec3())
+        unproject_depth(self.prev_vp, nx, ny, dv)
     }
     fn add_object(&mut self, obj: Mesh) {
         let hp0 = match self.cursor_px() {
@@ -5110,14 +5119,9 @@ impl State {
             self.pick_buf.unmap();
             self.pick_pending = false;
             self.pick_ready.store(false, Ordering::SeqCst);
-            if dv > 0.0 {
-                let nx = (self.pick_px.0 + 0.5 - vx) / vw * 2.0 - 1.0;
-                let ny = 1.0 - (self.pick_px.1 + 0.5 - vy) / vh * 2.0;
-                let q = self.pick_vp.as_dmat4().inverse() * glam::DVec4::new(nx as f64, ny as f64, dv as f64, 1.0);
-                self.pick_hit = Some((q.truncate() / q.w).as_vec3());
-            } else {
-                self.pick_hit = None;
-            }
+            let nx = (self.pick_px.0 + 0.5 - vx) / vw * 2.0 - 1.0;
+            let ny = 1.0 - (self.pick_px.1 + 0.5 - vy) / vh * 2.0;
+            self.pick_hit = unproject_depth(self.pick_vp, nx, ny, dv);
         }
         if self.rb_pending && self.rb_ready.load(Ordering::SeqCst) {
             {
@@ -6055,6 +6059,22 @@ mod queue_wiring_tests {
         l.set_pinned(9, false);
         l.remove(9);
         assert!(l.evict_candidates(3).is_empty());
+    }
+
+    #[test]
+    fn unproject_depth_inverts_the_reverse_z_projection() {
+        let view = Mat4::look_at_rh(Vec3::new(0.3, 0.2, 0.0), Vec3::new(0.3, 0.2, -1.0), Vec3::Y);
+        let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.5, 0.1);
+        let vp = proj * view;
+        for &z in &[1.0f32, 10.0, 1.0e4] {
+            let w = Vec3::new(0.3 + 0.2 * z, 0.2 - 0.1 * z, -z);
+            let c = vp * w.extend(1.0);
+            let (nx, ny, d) = (c.x / c.w, c.y / c.w, c.z / c.w);
+            let back = unproject_depth(vp, nx, ny, d).unwrap();
+            assert!((back - w).length() <= 1e-3 * z.max(1.0), "z={z}: {back:?} vs {w:?}");
+        }
+        assert_eq!(unproject_depth(vp, 0.0, 0.0, 0.0), None);
+        assert_eq!(unproject_depth(vp, 0.0, 0.0, -1.0), None);
     }
 
     #[test]
