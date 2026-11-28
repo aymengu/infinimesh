@@ -2633,6 +2633,57 @@ fn hold_visible(state: &mut VisibleHold, patches: &[SagePatch], hold_frames: u32
         .collect()
 }
 
+/// SAGE: how much of a sculpted displacement tile each tessellation level misses. `tile` is `res` x `res` values (row major,
+/// texel centres on the patch border, so uv = texel / (res - 1)). For level L the tile is sampled on a (2^L + 1)^2 lattice (bilinear
+/// where a node falls between texels), the lattice is interpolated bilinearly back to every texel and the largest absolute
+/// difference is divided by the tile's largest absolute value (so 0..=2, 2 only for a lattice that flips the sign of the peak). 0 for an all-zero or non-finite-free flat tile, 0 once the lattice
+/// has at least `res - 1` cells (every texel is a node), and zeros of length `max_level + 1` (max_level capped at 12) for a bad
+/// size (`res < 2` or `tile.len() != res * res`). Non-finite texels count as 0. Pure measurement, not wired.
+#[allow(dead_code)]
+fn disp_level_errors(tile: &[f32], res: usize, max_level: u32) -> Vec<f32> {
+    let ml = max_level.min(12);
+    let n = ml as usize + 1;
+    if res < 2 || tile.len() != res * res {
+        return vec![0.0; n];
+    }
+    let t: Vec<f32> = tile.iter().map(|&x| if x.is_finite() { x } else { 0.0 }).collect();
+    let peak = t.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak <= 0.0 {
+        return vec![0.0; n];
+    }
+    let sample = |u: f32, v: f32| -> f32 {
+        let (fx, fy) = (u.clamp(0.0, 1.0) * (res - 1) as f32, v.clamp(0.0, 1.0) * (res - 1) as f32);
+        let (x0, y0) = ((fx as usize).min(res - 2), (fy as usize).min(res - 2));
+        let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
+        let at = |x: usize, y: usize| t[y * res + x];
+        let top = at(x0, y0) * (1.0 - ax) + at(x0 + 1, y0) * ax;
+        let bot = at(x0, y0 + 1) * (1.0 - ax) + at(x0 + 1, y0 + 1) * ax;
+        top * (1.0 - ay) + bot * ay
+    };
+    (0..=ml)
+        .map(|l| {
+            let c = 1usize << l;
+            if c >= res - 1 {
+                return 0.0;
+            }
+            let nodes: Vec<f32> = (0..(c + 1) * (c + 1)).map(|k| sample((k % (c + 1)) as f32 / c as f32, (k / (c + 1)) as f32 / c as f32)).collect();
+            let mut worst = 0.0f32;
+            for y in 0..res {
+                for x in 0..res {
+                    let (u, v) = (x as f32 / (res - 1) as f32, y as f32 / (res - 1) as f32);
+                    let (ci, cj) = (((u * c as f32) as usize).min(c - 1), ((v * c as f32) as usize).min(c - 1));
+                    let (fu, fv) = (u * c as f32 - ci as f32, v * c as f32 - cj as f32);
+                    let nd = |a: usize, b: usize| nodes[b * (c + 1) + a];
+                    let top = nd(ci, cj) * (1.0 - fu) + nd(ci + 1, cj) * fu;
+                    let bot = nd(ci, cj + 1) * (1.0 - fu) + nd(ci + 1, cj + 1) * fu;
+                    worst = worst.max((t[y * res + x] - (top * (1.0 - fv) + bot * fv)).abs());
+                }
+            }
+            worst / peak
+        })
+        .collect()
+}
+
 /// Baseline: classic distance LOD. Level = floor(s - log2(distance)) clamped to 0..=TILE_LEVEL, with one global offset `s`
 /// chosen (bisection) as the largest that still fits `quad_budget`. Uses distance only, ignores importance and error.
 /// Non-finite distance counts as infinitely far (level 0); distance below 1e-6 is clamped to 1e-6.
@@ -10075,6 +10126,44 @@ mod visible_hold_tests {
             }
             assert!(pops[1] < pops[0], "{name}: hold must lower pop, {pops:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod disp_level_error_tests {
+    use super::*;
+
+    fn sine(res: usize, k: f32) -> Vec<f32> {
+        (0..res * res).map(|i| (std::f32::consts::TAU * k * (i % res) as f32 / (res - 1) as f32).sin()).collect()
+    }
+
+    #[test]
+    fn flat_and_bad_inputs_give_zeros_of_the_right_length() {
+        assert_eq!(disp_level_errors(&vec![0.0; 33 * 33], 33, 5), vec![0.0; 6]);
+        assert_eq!(disp_level_errors(&vec![0.7; 33 * 33], 33, 5)[5], 0.0);
+        assert_eq!(disp_level_errors(&[1.0, 2.0], 33, 4), vec![0.0; 5]);
+        assert_eq!(disp_level_errors(&[1.0], 1, 2), vec![0.0; 3]);
+        assert_eq!(disp_level_errors(&vec![f32::NAN; 9], 3, 20).len(), 13);
+    }
+
+    #[test]
+    fn low_frequency_is_monotone_and_ends_at_zero() {
+        let e = disp_level_errors(&sine(65, 1.0), 65, 8);
+        assert!(e[0] > 0.9, "{e:?}");
+        for w in e.windows(2) {
+            assert!(w[1] <= w[0] + 1e-6, "{e:?}");
+        }
+        assert_eq!(e[6], 0.0, "2^6 cells = res - 1: every texel is a node");
+        assert_eq!(e[8], 0.0);
+    }
+
+    #[test]
+    fn high_frequency_needs_deeper_levels() {
+        let (lo, hi) = (disp_level_errors(&sine(129, 1.0), 129, 7), disp_level_errors(&sine(129, 8.0), 129, 7));
+        assert!(hi[3] > 0.5 && hi[5] < 0.3, "{hi:?}");
+        assert!(lo[3] < hi[3] && lo[4] < 0.1, "{lo:?} {hi:?}");
+        assert_eq!(hi[7], 0.0);
+        assert!(hi.iter().all(|x| x.is_finite() && *x >= 0.0 && *x <= 2.0 + 1e-6));
     }
 }
 
