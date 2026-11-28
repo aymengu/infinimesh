@@ -11640,3 +11640,32 @@ mod detail_frequency_tests {
         assert!(f.windows(2).all(|w| w[0] < w[1]), "monotone in frequency: {f:?}");
     }
 }
+
+#[cfg(test)]
+mod sage_entry_lag_tests {
+    use super::*;
+
+    fn scene() -> (Vec<Vec<SagePatch>>, Vec<Vec<f32>>, SageRunConfig) {
+        let info = PatchSelfInfo { geom_err: 1.0, disp_max: 0.0, curvature: 0.5, uncertainty: 0, tile_state: 0, age_frames: 0 };
+        let p = |imp: f32| SagePatch { info, importance: imp, distance: 1.0 };
+        // patch 0 always visible; patch 1 hidden in frame 0 and visible afterwards
+        let mut frames = vec![vec![p(1.0), p(0.0)]];
+        for _ in 0..5 {
+            frames.push(vec![p(1.0), p(1.0)]);
+        }
+        let tabs = vec![(0..=5).map(|l| 0.5f32.powi(l)).collect::<Vec<f32>>(); 2];
+        let cfg = SageRunConfig { budget: 4.0 * level_quads(3), decay: 0.5, floor_frac: 0.0, px_per_unit: 400.0, min_px: 0.0, max_step: 1, hold_frames: 0 };
+        (frames, tabs, cfg)
+    }
+
+    #[test]
+    fn entering_patch_climbs_one_level_per_frame_in_mode_e() {
+        let (frames, tabs, cfg) = scene();
+        let e = run_sage_path(SageMode::Temporal, &frames, &tabs, &cfg);
+        let b = run_sage_path(SageMode::ImprovedLod, &frames, &tabs, &cfg);
+        // in frame 1 the entering patch is at most 1 level up from 0, so E spends less than B right after the entry
+        assert!(e[1].quads < b[1].quads, "E {} vs B {}", e[1].quads, b[1].quads);
+        // and E needs several frames to catch up
+        assert!(e[2].quads > e[1].quads);
+    }
+}
