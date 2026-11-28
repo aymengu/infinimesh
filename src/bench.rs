@@ -364,4 +364,21 @@ mod tests {
         assert!(a.starts_with(REPORT_HEADER));
         assert!(run_bench(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, 3).lines().count() == 1);
     }
+
+    #[test]
+    fn mode_a_constant_level() {
+        let h = 0.5f32;
+        let c: [Vec3; 8] = [Vec3::new(-h,-h,-h),Vec3::new(h,-h,-h),Vec3::new(h,h,-h),Vec3::new(-h,h,-h),Vec3::new(-h,-h,h),Vec3::new(h,-h,h),Vec3::new(h,h,h),Vec3::new(-h,h,h)];
+        let quads = vec![[0u32,3,2,1],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[3,0,4,7]];
+        let m = Mesh { pos: c.to_vec(), nrm: c.iter().map(|p| p.normalize()).collect(), quads };
+        let m = crate::refine_mesh_to(m, BENCH_MIN_PATCHES);
+        let path = bench_camera_path(10, 0.866 * 2.5, Vec3::ZERO);
+        let fr = bench_frames(&m, &path, BENCH_VIEWPORT);
+        // mode A = distance LOD at 16 quads per cage quad: 4^2 = 16 sits exactly on level 2, and the eye distance spreads over
+        // less than a factor 2, so floor(s - log2 d) is 2 for every patch in every frame (that is why A reports pop 0).
+        for f in &fr {
+            let lv = crate::distance_lod_levels(f, m.quads.len() as f64 * 16.0);
+            assert!(lv.iter().all(|&l| l == 2), "levels {:?}", (lv.iter().min(), lv.iter().max()));
+        }
+    }
 }
