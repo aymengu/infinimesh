@@ -1657,6 +1657,29 @@ fn micro_raster_wins(avg_quad_px: f32, quads: f64, m: &RasterCostModel) -> bool 
     cs < hw
 }
 
+/// GPU cull+draw time (ms) the v2 controller steers to when timestamps are available (half of a 60 Hz frame).
+const GPU_MS_BUDGET: f32 = 8.0;
+
+/// HUD text for the GPU stage times: `gpu cull 0.12 draw 1.50 ms`, or `gpu n/a` without a measurement (non-finite counts as none).
+fn gpu_hud_line(t: Option<(f64, f64)>) -> String {
+    match t {
+        Some((c, d)) if c.is_finite() && d.is_finite() => format!("gpu cull {:.2} draw {:.2} ms", c, d),
+        _ => "gpu n/a".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod gpu_hud_line_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_hud_line_cases() {
+        assert_eq!(gpu_hud_line(None), "gpu n/a");
+        assert_eq!(gpu_hud_line(Some((0.123, 1.5))), "gpu cull 0.12 draw 1.50 ms");
+        assert_eq!(gpu_hud_line(Some((f64::NAN, 1.0))), "gpu n/a");
+    }
+}
+
 /// Parameters of `next_lod_scale_v2`. `gpu_ms_budget` 0 turns the GPU-time term off.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
@@ -1775,6 +1798,8 @@ fn timed<T>(t: &mut PassTimes, id: PassId, f: impl FnOnce() -> T) -> T {
     t.record(id, t0.elapsed().as_secs_f64() * 1e6);
     r
 }
+
+mod gpu_timer;
 
 #[cfg(test)]
 mod pass_times_tests {
@@ -4114,6 +4139,8 @@ struct State {
     worst_t: Instant,
     /// Per-pass CPU encode time EMAs filled by `render` (see `PassTimes`).
     pass_times: PassTimes,
+    /// GPU stage timing ring; None without TIMESTAMP_QUERY (HUD shows `gpu n/a`).
+    gpu_timer: Option<gpu_timer::GpuTimer>,
 }
 
 impl State {
@@ -4566,6 +4593,7 @@ impl State {
             mapped_at_creation: false,
         });
         let now = Instant::now();
+        let gpu_timer = if has_timestamps { Some(gpu_timer::GpuTimer::new(&device, &queue)) } else { None };
         let mut s = Self {
             window,
             surface,
@@ -4699,6 +4727,7 @@ impl State {
             worst_shown: 0.0,
             worst_t: now,
             pass_times: PassTimes::default(),
+            gpu_timer,
         };
         s.rebuild_bgs();
         s
@@ -4720,7 +4749,7 @@ impl State {
         let b = self.cull_bg_b.as_ref().unwrap();
         let rounds = queue_rounds(self.lmax);
         {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_seed"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_seed"), timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.cull_first()) });
             pass.set_bind_group(0, a, &[]);
             pass.set_pipeline(&self.cs_reset);
             pass.dispatch_workgroups(1, 1, 1);
@@ -4738,7 +4767,7 @@ impl State {
                 pass.dispatch_workgroups(1, 1, 1);
             }
             enc.copy_buffer_to_buffer(&self.q_ctl, 8, &self.q_disp, 0, 12);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_expand"), timestamp_writes: None });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull_expand"), timestamp_writes: if k == rounds { self.gpu_timer.as_ref().and_then(|t| t.cull_last()) } else { None } });
             pass.set_bind_group(0, if k % 2 == 0 { a } else { b }, &[]);
             pass.set_pipeline(if k == rounds { &self.cs_drain } else { &self.cs_expand });
             pass.dispatch_workgroups_indirect(&self.q_disp, 0);
@@ -6168,7 +6197,10 @@ impl State {
             }
             let old = self.lod_scale;
             self.lod_scale = if self.ctrl_v2 {
-                next_lod_scale_v2(old, dq, 0.0, &BudgetParams::DEFAULT)
+                match self.gpu_timer.as_ref().and_then(|t| t.last) {
+                    Some((c, d)) => next_lod_scale_v2(old, dq, (c + d) as f32, &BudgetParams { gpu_ms_budget: GPU_MS_BUDGET, ..BudgetParams::DEFAULT }),
+                    None => next_lod_scale_v2(old, dq, 0.0, &BudgetParams::DEFAULT),
+                }
             } else {
                 next_lod_scale(old, dq)
             };
@@ -6278,7 +6310,7 @@ impl State {
             let hw = vw_l.min(280.0);
             let x0 = vx_l;
             let y0 = vy_l;
-            let hud_h = 261.0f32;
+            let hud_h = 279.0f32;
             ui.fill(x0, y0, hw, hud_h, 0x141517, 0.94);
             ui.fill(x0 + hw - 1.0, y0, 1.0, hud_h, brd, 1.0);
             ui.fill(x0, y0 + hud_h - 1.0, hw, 1.0, brd, 1.0);
@@ -6313,6 +6345,8 @@ impl State {
                 y += 14.0 + 6.0;
             }
             ui.textc(px, y + 7.0, 10.0, &encode_hud_line(&self.pass_times), dim);
+            y += 18.0;
+            ui.textc(px, y + 7.0, 10.0, &gpu_hud_line(self.gpu_timer.as_ref().and_then(|t| t.last)), dim);
         }
 
         // view mode switcher
@@ -6693,6 +6727,9 @@ impl State {
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut pt = self.pass_times;
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.begin_frame();
+        }
 
         if self.reset_sculpt {
             enc.clear_buffer(&self.mesh.disp, 0, None);
@@ -6723,7 +6760,7 @@ impl State {
             if self.cull_queue && self.q_cap > 0 {
                 self.record_cull_queue(&mut enc, pc);
             } else {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull"), timestamp_writes: None });
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("cull"), timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.cull_only()) });
                 pass.set_bind_group(0, self.cull_bg.as_ref().unwrap(), &[]);
                 pass.set_pipeline(&self.cs_reset);
                 pass.dispatch_workgroups(1, 1, 1);
@@ -6748,7 +6785,7 @@ impl State {
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: self.gpu_timer.as_ref().and_then(|t| t.draw()),
                     occlusion_query_set: None,
                 });
                 let pi = (if self.wire { 2 } else { 0 }) + (if self.hw_cull { 1 } else { 0 });
@@ -6768,6 +6805,9 @@ impl State {
                 }
         });
 
+        if let Some(t) = self.gpu_timer.as_ref() {
+            t.resolve(&mut enc);
+        }
         timed(&mut pt, PassId::Hiz, || self.record_hiz(&mut enc));
 
         if self.phase2 {
@@ -6857,6 +6897,9 @@ impl State {
         }
         self.pass_times = pt;
         self.queue.submit(Some(enc.finish()));
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.after_submit();
+        }
         self.window.pre_present_notify();
         frame.present();
 
@@ -6875,6 +6918,9 @@ impl State {
             self.pick_pending = true;
         }
         self.device.poll(wgpu::Maintain::Poll);
+        if let Some(t) = self.gpu_timer.as_mut() {
+            t.collect();
+        }
         if self.pick_pending && self.pick_ready.load(Ordering::SeqCst) {
             let dv = {
                 let data = self.pick_buf.slice(..).get_mapped_range();
