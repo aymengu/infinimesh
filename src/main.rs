@@ -2308,6 +2308,23 @@ fn allocate_levels_stable(prev: &[u32], patches: &[SagePatch], quad_budget: f64,
     levels
 }
 
+/// SAGE: build the self-knowledge record of a real cage patch (corners `p`, vertex normals `n`, largest stored displacement
+/// `disp_max`). `geom_err` = max `patch_geom_error` of the flat bilinear surface (blend 0) against the normal-projected one
+/// (blend 1) on a 5x5 lattice: how much the normals bend the patch away from a flat quad, relative to `patch_s_cpu` (so it is
+/// scale invariant). `curvature` = mean angle in radians between the normals at the four corners (cyclic order). Fresh record:
+/// tile_state 0, uncertainty 0, age 0. Non-finite results become 0. Not wired.
+#[allow(dead_code)]
+fn self_info_from_patch(p: &[Vec3; 4], n: &[Vec3; 4], disp_max: f32) -> PatchSelfInfo {
+    let fin = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let geom_err = patch_geom_error(p, n, 0.0, 4, &|uv| eval_pos_blend_cpu(p, n, uv, 1.0)).0;
+    let mut ang = 0.0f32;
+    for i in 0..4 {
+        let (a, b) = (n[i].normalize_or_zero(), n[(i + 1) % 4].normalize_or_zero());
+        ang += a.dot(b).clamp(-1.0, 1.0).acos();
+    }
+    PatchSelfInfo { geom_err: fin(geom_err), disp_max: fin(disp_max), curvature: fin(ang * 0.25), uncertainty: 0, tile_state: 0, age_frames: 0 }
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8400,5 +8417,53 @@ mod effective_err_tests {
     fn uncertain_patch_wants_more_detail() {
         let (a, b) = (inf(1.0, 0, 0), inf(1.0, 200, 500));
         assert!(refine_gain(&b, 2, 1.0) > refine_gain(&a, 2, 1.0));
+    }
+}
+
+#[cfg(test)]
+mod self_info_from_patch_tests {
+    use super::*;
+
+    fn quad(s: f32) -> [Vec3; 4] {
+        [Vec3::new(0.0, 0.0, 0.0) * s, Vec3::new(1.0, 0.0, 0.0) * s, Vec3::new(1.0, 1.0, 0.0) * s, Vec3::new(0.0, 1.0, 0.0) * s]
+    }
+
+    fn bent_normals(k: f32) -> [Vec3; 4] {
+        // tilt each corner normal outward from the centre by k
+        let c = Vec3::new(0.5, 0.5, 0.0);
+        let q = quad(1.0);
+        [0, 1, 2, 3].map(|i| (Vec3::Z + (q[i] - c) * k).normalize())
+    }
+
+    #[test]
+    fn flat_quad_knows_it_is_flat() {
+        let i = self_info_from_patch(&quad(1.0), &[Vec3::Z; 4], 0.25);
+        assert!(i.geom_err < 1e-6 && i.curvature < 1e-3, "{i:?}");
+        assert_eq!((i.disp_max, i.uncertainty, i.tile_state, i.age_frames), (0.25, 0, 0, 0));
+    }
+
+    #[test]
+    fn bent_quad_has_more_error_and_curvature() {
+        let flat = self_info_from_patch(&quad(1.0), &[Vec3::Z; 4], 0.0);
+        let (a, b) = (self_info_from_patch(&quad(1.0), &bent_normals(0.3), 0.0), self_info_from_patch(&quad(1.0), &bent_normals(0.8), 0.0));
+        assert!(a.geom_err > flat.geom_err && b.geom_err > a.geom_err, "{flat:?} {a:?} {b:?}");
+        assert!(a.curvature > flat.curvature && b.curvature > a.curvature);
+    }
+
+    #[test]
+    fn scale_invariant() {
+        let n = bent_normals(0.5);
+        let (a, b) = (self_info_from_patch(&quad(1.0), &n, 0.0), self_info_from_patch(&quad(37.0), &n, 0.0));
+        assert!((a.geom_err - b.geom_err).abs() < 1e-4 * a.geom_err.max(1e-3), "{a:?} {b:?}");
+        assert!((a.curvature - b.curvature).abs() < 1e-6);
+    }
+
+    #[test]
+    fn degenerate_input_never_gives_nan() {
+        let z = [Vec3::ZERO; 4];
+        for (p, n) in [(z, [Vec3::ZERO; 4]), (quad(1.0), [Vec3::ZERO; 4]), (z, [Vec3::Z; 4]), (quad(f32::MAX), [Vec3::Z; 4]), ([Vec3::splat(f32::NAN); 4], [Vec3::Z; 4])] {
+            let i = self_info_from_patch(&p, &n, f32::NAN);
+            assert!(i.geom_err.is_finite() && i.curvature.is_finite() && i.disp_max == 0.0, "{i:?}");
+        }
     }
 }
