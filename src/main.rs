@@ -2905,7 +2905,7 @@ impl State {
             let pb2 = pb * 2;
             let idx_len = ni * 4;
             let json = format!(
-                r#"{{"asset":{{"version":"2.0","generator":"mega-poly"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"mode":4}}]}}],"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb},"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb2},"byteLength":{idx_len},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3","min":[{mnx},{mny},{mnz}],"max":[{mxx},{mxy},{mxz}]}},{{"bufferView":1,"componentType":5126,"count":{nv},"type":"VEC3"}},{{"bufferView":2,"componentType":5125,"count":{ni},"type":"SCALAR"}}]}}"#
+                r#"{{"asset":{{"version":"2.0","generator":"infinimesh"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2,"mode":4}}]}}],"buffers":[{{"byteLength":{bin_len}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb},"byteLength":{pb},"target":34962}},{{"buffer":0,"byteOffset":{pb2},"byteLength":{idx_len},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{nv},"type":"VEC3","min":[{mnx},{mny},{mnz}],"max":[{mxx},{mxy},{mxz}]}},{{"bufferView":1,"componentType":5126,"count":{nv},"type":"VEC3"}},{{"bufferView":2,"componentType":5125,"count":{ni},"type":"SCALAR"}}]}}"#
             );
             let mut jb = json.into_bytes();
             while jb.len() % 4 != 0 {
@@ -5205,13 +5205,14 @@ mod max_tiles_tests {
 #[cfg(test)]
 mod name_tests {
     #[test]
-    fn no_old_product_name_in_string_literals() {
-        for (i, line) in include_str!("main.rs").lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") || line.contains("mega-poly\" in") || t.contains("fn no_old_product_name") {
+    fn no_old_product_name_in_source() {
+        let src = include_str!("main.rs");
+        let end = src.find(concat!("mod name", "_tests")).unwrap();
+        let old = ["mega", "poly"].join("-");
+        for (i, line) in src[..end].lines().enumerate() {
+            if line.trim_start().starts_with("//") {
                 continue;
             }
-            let old = ["mega", "poly"].join("-");
             assert!(!line.to_lowercase().contains(&old), "line {}: old product name", i + 1);
         }
     }
