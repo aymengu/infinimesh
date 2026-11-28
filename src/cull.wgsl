@@ -39,7 +39,7 @@ fn reset(@builtin(local_invocation_index) i: u32) {
   if (i < NL) {
     atomicStore(&args[i * 5u + 1u], 0u);
   }
-  if (i < 4u) {
+  if (i < 6u) {
     atomicStore(&args[STAT + i], 0u);
   }
 }
@@ -135,7 +135,11 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
   var sp = 1u;
   var guard = 0u;
   loop {
-    if (sp == 0u || guard > 4096u) {
+    if (sp == 0u) {
+      break;
+    }
+    if (guard > 4096u) {
+      atomicAdd(&args[STAT + 5u], 1u);
       break;
     }
     guard = guard + 1u;
@@ -179,7 +183,11 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n3 = edge_n(p00, p01);
     let nmax = max(max(n0, n1), max(n2, n3));
 
-    if (lod_on && d + lt < lmax && nmax > exp2(f32(lt)) && sp + 4u <= 128u) {
+    let want_split = lod_on && d + lt < lmax && nmax > exp2(f32(lt));
+    if (want_split && sp + 4u > 128u) {
+      atomicAdd(&args[STAT + 4u], 1u);
+    }
+    if (want_split && sp + 4u <= 128u) {
       let cxl = txl << 1u;
       let cyl = tyl << 1u;
       let cxh = (txh << 1u) | (txl >> 31u);
