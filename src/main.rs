@@ -1583,6 +1583,24 @@ fn level_with_hysteresis(prev: u32, want: f32, band: f32, cap: u32) -> u32 {
     }
 }
 
+/// Popping score between two frames: sum over tiles of `areas_px[i] * |cur[i] - prev[i]|` (screen area in px^2 times the level
+/// change), so one level step over a tile scores exactly its area. The three slices are the same tiles in the same order;
+/// extra entries in the longer slices are ignored, non-finite or negative areas count as 0. 0 means no visible level change.
+/// Pure metric for the HUD and tests; not wired.
+#[allow(dead_code)]
+fn pop_score(prev_levels: &[u32], cur_levels: &[u32], areas_px: &[f32]) -> f32 {
+    let n = prev_levels.len().min(cur_levels.len()).min(areas_px.len());
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let a = areas_px[i];
+        if a.is_finite() && a > 0.0 {
+            let d = (cur_levels[i] as i64 - prev_levels[i] as i64).unsigned_abs();
+            sum += a as f64 * d as f64;
+        }
+    }
+    sum as f32
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -5677,6 +5695,43 @@ mod level_hysteresis_tests {
         }
         assert_eq!(level_with_hysteresis(3, f32::NAN, 0.3, 24), 0);
         assert_eq!(level_with_hysteresis(0, -2.0, f32::NAN, 24), 0);
+    }
+}
+
+#[cfg(test)]
+mod pop_score_tests {
+    use super::*;
+
+    #[test]
+    fn identical_frames_score_zero() {
+        let l = [3u32, 5, 7, 7];
+        assert_eq!(pop_score(&l, &l, &[10.0, 20.0, 30.0, 40.0]), 0.0);
+        assert_eq!(pop_score(&[], &[], &[]), 0.0);
+    }
+
+    #[test]
+    fn one_level_change_scores_its_area() {
+        assert_eq!(pop_score(&[3, 5], &[4, 5], &[12.5, 99.0]), 12.5);
+        assert_eq!(pop_score(&[4, 5], &[3, 5], &[12.5, 99.0]), 12.5);
+        assert_eq!(pop_score(&[3], &[6], &[2.0]), 6.0);
+    }
+
+    #[test]
+    fn order_independent() {
+        let (p, c, a) = ([1u32, 4, 6, 2, 9], [2u32, 4, 3, 2, 8], [5.0f32, 7.0, 11.0, 13.0, 17.0]);
+        let base = pop_score(&p, &c, &a);
+        let idx = [3usize, 0, 4, 2, 1];
+        let pp: Vec<u32> = idx.iter().map(|&i| p[i]).collect();
+        let cc: Vec<u32> = idx.iter().map(|&i| c[i]).collect();
+        let aa: Vec<f32> = idx.iter().map(|&i| a[i]).collect();
+        assert_eq!(pop_score(&pp, &cc, &aa), base);
+        assert_eq!(base, 5.0 + 33.0 + 17.0);
+    }
+
+    #[test]
+    fn ignores_bad_areas_and_length_mismatch() {
+        assert_eq!(pop_score(&[1, 1, 1], &[2, 2, 2], &[f32::NAN, -4.0, 3.0]), 3.0);
+        assert_eq!(pop_score(&[1, 1, 1], &[2, 2], &[1.0, 1.0, 1.0]), 2.0);
     }
 }
 
