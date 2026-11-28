@@ -1796,6 +1796,48 @@ impl PickId {
     }
 }
 
+/// Dirty-block bitmap of one displacement tile ((d+1)^2 texels) in 16 x 16 texel blocks (not wired; for the stroke journal).
+#[allow(dead_code)]
+const DIRTY_BLOCK: u32 = 16;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirtyBlocks {
+    d: u32,
+    n: u32,
+    bits: Vec<bool>,
+}
+
+#[allow(dead_code)]
+impl DirtyBlocks {
+    fn new(d: u32) -> Self {
+        let n = (d + 1 + DIRTY_BLOCK - 1) / DIRTY_BLOCK;
+        Self { d, n, bits: vec![false; (n * n) as usize] }
+    }
+
+    /// Marks every block touched by the inclusive texel rect, clamped to the tile. An empty/inverted rect marks nothing.
+    fn mark_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        if x1 < x0 || y1 < y0 || x0 > self.d || y0 > self.d {
+            return;
+        }
+        let (x1, y1) = (x1.min(self.d), y1.min(self.d));
+        for by in y0 / DIRTY_BLOCK..=y1 / DIRTY_BLOCK {
+            for bx in x0 / DIRTY_BLOCK..=x1 / DIRTY_BLOCK {
+                self.bits[(by * self.n + bx) as usize] = true;
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let n = self.n;
+        self.bits.iter().enumerate().filter(|(_, &b)| b).map(move |(i, _)| (i as u32 % n, i as u32 / n))
+    }
+
+    fn count(&self) -> usize {
+        self.bits.iter().filter(|&&b| b).count()
+    }
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -6141,6 +6183,26 @@ mod queue_wiring_tests {
         }
         assert_eq!(PickId::quantise(-1.0), 0);
         assert_eq!(PickId::quantise(2.0), 255);
+    }
+
+    #[test]
+    fn dirty_blocks_mark_rects_and_clamp() {
+        let mut b = DirtyBlocks::new(256);
+        assert_eq!(b.n, 17, "257 texels in 16-texel blocks");
+        assert_eq!(b.count(), 0);
+        b.mark_rect(5, 5, 5, 5);
+        assert_eq!(b.iter().collect::<Vec<_>>(), vec![(0, 0)]);
+        b.mark_rect(15, 15, 16, 16);
+        assert_eq!(b.count(), 4, "rect across block edges touches 2x2 blocks (one already set)");
+        let mut c = DirtyBlocks::new(256);
+        c.mark_rect(250, 250, 9999, 9999);
+        assert_eq!(c.iter().collect::<Vec<_>>(), vec![(15, 15), (16, 15), (15, 16), (16, 16)]);
+        c.mark_rect(300, 0, 400, 5);
+        c.mark_rect(10, 10, 3, 3);
+        assert_eq!(c.count(), 4, "outside or inverted rects mark nothing");
+        let mut d = DirtyBlocks::new(15);
+        d.mark_rect(0, 0, 15, 15);
+        assert_eq!((d.n, d.count()), (1, 1));
     }
 
     #[test]
