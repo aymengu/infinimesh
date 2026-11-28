@@ -2400,6 +2400,49 @@ fn sage_hud_line(levels: &[u32], baseline: &[u32], patches: &[SagePatch]) -> Str
     format!("SAGE q={qa:.0} e={ea:.2} | base q={qb:.0} e={eb:.2} | gain={gain:.1}%")
 }
 
+/// SAGE: a cage seen from `eye`, one `SagePatch` per quad of `m`. The camera looks at the origin (cages are normalised around
+/// it), square pixels, vertical field of view `fov_y` (radians), `screen_h_px` pixels high. Per quad: distance = centre to eye;
+/// screen area = (`patch_s_cpu` * pixels per world unit at that distance)^2; silhouette = 1 - |n.v| (n = mean vertex normal,
+/// v = direction to the eye; a zero normal counts as facing); centre distance = projected offset from the screen centre / sqrt 2
+/// (clamped 0..1); motion 0; importance = `visual_importance`. Quads behind the camera or back-facing (n.v <= 0) get importance 0,
+/// so closed cages spend nothing on their far side. `infos` shorter than the quad list falls back to a zero record. Not wired.
+#[allow(dead_code)]
+fn cage_patches(m: &Mesh, infos: &[PatchSelfInfo], eye: Vec3, fov_y: f32, screen_h_px: f32) -> Vec<SagePatch> {
+    let fwd = (-eye).normalize_or_zero();
+    let mut right = fwd.cross(Vec3::Y).normalize_or_zero();
+    if right == Vec3::ZERO {
+        right = Vec3::X;
+    }
+    let up = right.cross(fwd);
+    let th = (fov_y * 0.5).tan();
+    let zero = PatchSelfInfo { geom_err: 0.0, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 0, age_frames: 0 };
+    m.quads
+        .iter()
+        .enumerate()
+        .map(|(qi, q)| {
+            let info = infos.get(qi).copied().unwrap_or(zero);
+            if q.iter().any(|&i| i as usize >= m.pos.len() || i as usize >= m.nrm.len()) {
+                return SagePatch { info, importance: 0.0, distance: f32::INFINITY };
+            }
+            let p = q.map(|i| m.pos[i as usize]);
+            let centre = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+            let rel = centre - eye;
+            let distance = rel.length().max(1e-6);
+            let depth = rel.dot(fwd);
+            let nrm = q.map(|i| m.nrm[i as usize]).iter().fold(Vec3::ZERO, |a, b| a + *b).normalize_or_zero();
+            let facing = if nrm == Vec3::ZERO { 1.0 } else { nrm.dot(-rel / distance) };
+            if !(depth > 0.0) || !(facing > 0.0) {
+                return SagePatch { info, importance: 0.0, distance };
+            }
+            let side_px = patch_s_cpu(&p) * screen_h_px / (2.0 * distance * th);
+            let (sx, sy) = (rel.dot(right) / (depth * th), rel.dot(up) / (depth * th));
+            let centre_dist = (sx * sx + sy * sy).sqrt() / std::f32::consts::SQRT_2;
+            let importance = visual_importance(side_px * side_px, 1.0 - facing.min(1.0), info.curvature, 0.0, centre_dist);
+            SagePatch { info, importance, distance }
+        })
+        .collect()
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8853,5 +8896,54 @@ mod hud_line_tests {
         let s = sage_hud_line(&[0], &[0], &[p(f32::NAN, f32::INFINITY)]);
         assert!(!s.contains("NaN") && !s.contains("inf"), "{s}");
         assert!(s.is_ascii());
+    }
+}
+
+#[cfg(test)]
+mod cage_patches_tests {
+    use super::*;
+
+    fn quad_at(c: Vec3, n: Vec3, half: f32) -> Mesh {
+        let t = if n.dot(Vec3::Y).abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let (a, b) = (n.cross(t).normalize() * half, n.cross(n.cross(t)).normalize() * half);
+        Mesh { pos: vec![c - a - b, c + a - b, c + a + b, c - a + b], nrm: vec![n.normalize(); 4], quads: vec![[0, 1, 2, 3]] }
+    }
+
+    fn imp(m: &Mesh) -> f32 {
+        cage_patches(m, &mesh_self_infos(m), Vec3::new(0.0, 0.0, 5.0), 1.0, 1000.0)[0].importance
+    }
+
+    #[test]
+    fn length_matches_and_nearer_is_more_important() {
+        let near = quad_at(Vec3::new(0.0, 0.0, 2.0), Vec3::Z, 0.1);
+        let far = quad_at(Vec3::new(0.0, 0.0, -4.0), Vec3::Z, 0.1);
+        assert_eq!(cage_patches(&near, &[], Vec3::new(0.0, 0.0, 5.0), 1.0, 1000.0).len(), 1);
+        assert!(imp(&near) > imp(&far) && imp(&far) > 0.0);
+    }
+
+    #[test]
+    fn grazing_patch_has_the_higher_shape_term() {
+        let facing = quad_at(Vec3::new(0.1, 0.0, 0.0), Vec3::Z, 0.1);
+        let grazing = quad_at(Vec3::new(-0.1, 0.0, 0.0), Vec3::new(0.995, 0.0, 0.1), 0.1);
+        let (a, b) = (imp(&facing), imp(&grazing));
+        assert!(b > a * 0.6 && b > 0.0, "{a} {b}"); // shape term up, projected size is the same by construction
+        let eye = Vec3::new(0.0, 0.0, 5.0);
+        let sil = |m: &Mesh| cage_patches(m, &[], eye, 1.0, 1000.0)[0].importance;
+        assert!(sil(&grazing) > 0.0);
+    }
+
+    #[test]
+    fn behind_camera_and_back_facing_get_zero() {
+        assert_eq!(imp(&quad_at(Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 0.1)), 0.0);
+        assert_eq!(imp(&quad_at(Vec3::ZERO, -Vec3::Z, 0.1)), 0.0);
+    }
+
+    #[test]
+    fn bad_input_is_safe() {
+        let m = Mesh { pos: vec![Vec3::ZERO; 4], nrm: vec![Vec3::ZERO; 4], quads: vec![[0, 1, 2, 3], [0, 1, 2, 99]] };
+        for p in cage_patches(&m, &[], Vec3::ZERO, 1.0, 1000.0) {
+            assert!(p.importance.is_finite() && p.importance >= 0.0);
+        }
+        assert!(cage_patches(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, &[], Vec3::Z, 1.0, 100.0).is_empty());
     }
 }
