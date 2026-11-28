@@ -1601,6 +1601,43 @@ fn pop_score(prev_levels: &[u32], cur_levels: &[u32], areas_px: &[f32]) -> f32 {
     sum as f32
 }
 
+/// Relative cost model (arbitrary units, only ratios matter) for hardware raster vs a compute visibility-buffer rasteriser.
+/// Hardware: per quad `hw_setup` + `hw_px` * shaded pixels, where tiny triangles shade whole 2x2 helper blocks, modelled as
+/// a + 2*sqrt(a) + 1 for an area of `a` px^2. Compute: per quad `cs_setup` + `cs_px` * a, plus `cs_fixed` per frame (clear, resolve).
+/// Constants are a first estimate to be calibrated with HUD timings (docs/DECISIONS.md); not wired.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct RasterCostModel {
+    hw_setup: f64,
+    hw_px: f64,
+    cs_setup: f64,
+    cs_px: f64,
+    cs_fixed: f64,
+}
+
+#[allow(dead_code)]
+impl RasterCostModel {
+    const DEFAULT: RasterCostModel = RasterCostModel { hw_setup: 1.0, hw_px: 0.5, cs_setup: 1.2, cs_px: 1.0, cs_fixed: 2.0e4 };
+
+    /// (hardware cost, compute cost) of `quads` quads of average area `avg_quad_px` (px^2). Bad inputs cost 0.
+    fn costs(&self, avg_quad_px: f32, quads: f64) -> (f64, f64) {
+        if !(avg_quad_px > 0.0) || !avg_quad_px.is_finite() || !(quads > 0.0) || !quads.is_finite() {
+            return (0.0, 0.0);
+        }
+        let a = avg_quad_px as f64;
+        let hw = quads * (self.hw_setup + self.hw_px * (a + 2.0 * a.sqrt() + 1.0));
+        let cs = quads * (self.cs_setup + self.cs_px * a) + self.cs_fixed;
+        (hw, cs)
+    }
+}
+
+/// True when the compute rasteriser is estimated cheaper than hardware raster for this frame's quads.
+#[allow(dead_code)]
+fn micro_raster_wins(avg_quad_px: f32, quads: f64, m: &RasterCostModel) -> bool {
+    let (hw, cs) = m.costs(avg_quad_px, quads);
+    cs < hw
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -5732,6 +5769,50 @@ mod pop_score_tests {
     fn ignores_bad_areas_and_length_mismatch() {
         assert_eq!(pop_score(&[1, 1, 1], &[2, 2, 2], &[f32::NAN, -4.0, 3.0]), 3.0);
         assert_eq!(pop_score(&[1, 1, 1], &[2, 2], &[1.0, 1.0, 1.0]), 2.0);
+    }
+}
+
+#[cfg(test)]
+mod micro_raster_cost_tests {
+    use super::*;
+
+    const M: RasterCostModel = RasterCostModel::DEFAULT;
+
+    #[test]
+    fn wins_for_pixel_sized_quads_loses_for_big_ones() {
+        for a in [0.5f32, 1.0, 2.0] {
+            assert!(micro_raster_wins(a, 2.0e6, &M), "area {a}");
+        }
+        for a in [8.0f32, 16.0, 64.0] {
+            assert!(!micro_raster_wins(a, 2.0e6, &M), "area {a}");
+        }
+    }
+
+    #[test]
+    fn single_crossover_monotone_in_quad_size() {
+        let mut was_loss = false;
+        let mut a = 1.0f32;
+        while a < 200.0 {
+            let w = micro_raster_wins(a, 1.0e6, &M);
+            assert!(!(was_loss && w), "flipped back to a win at {a}");
+            was_loss |= !w;
+            a += 0.25;
+        }
+        assert!(was_loss);
+    }
+
+    #[test]
+    fn few_quads_never_pay_the_fixed_cost() {
+        assert!(!micro_raster_wins(1.0, 1000.0, &M));
+        assert!(micro_raster_wins(1.0, 1.0e6, &M));
+    }
+
+    #[test]
+    fn bad_inputs_do_not_win() {
+        assert!(!micro_raster_wins(f32::NAN, 1.0e6, &M));
+        assert!(!micro_raster_wins(0.0, 1.0e6, &M));
+        assert!(!micro_raster_wins(1.0, f64::NAN, &M));
+        assert!(!micro_raster_wins(1.0, -5.0, &M));
     }
 }
 
