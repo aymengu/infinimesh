@@ -1551,6 +1551,7 @@ enum Action {
     ToggleNoise,
     ToggleVsync,
     ToggleCtrlV2,
+    ToggleSageCaps,
     ToggleBlend025,
     CycleSageMode,
     ToggleCull,
@@ -1825,6 +1826,7 @@ fn timed<T>(t: &mut PassTimes, id: PassId, f: impl FnOnce() -> T) -> T {
 mod bench;
 mod caps;
 mod gpu_timer;
+mod sage_caps;
 
 #[cfg(test)]
 mod pass_times_tests {
@@ -2941,7 +2943,7 @@ fn entry_prev(prev: &[u32], was_live: &[bool], target: &[u32]) -> Vec<u32> {
 /// `SHADER_MAX_LEVEL`; hidden patches, and a `visible` slice of a different length, get `u32::MAX` = no cap, so the original
 /// cull decides. Pure; the fill that uploads it is wired separately.
 #[allow(dead_code)]
-fn caps_from_levels(levels: &[u32], visible: &[bool]) -> Vec<u32> {
+pub(crate) fn caps_from_levels(levels: &[u32], visible: &[bool]) -> Vec<u32> {
     if levels.len() != visible.len() {
         return vec![u32::MAX; levels.len()];
     }
@@ -3234,7 +3236,12 @@ fn sage_hud_line(levels: &[u32], baseline: &[u32], patches: &[SagePatch]) -> Str
 /// so closed cages spend nothing on their far side. `infos` shorter than the quad list falls back to a zero record. Not wired.
 #[allow(dead_code)]
 fn cage_patches(m: &Mesh, infos: &[PatchSelfInfo], eye: Vec3, fov_y: f32, screen_h_px: f32) -> Vec<SagePatch> {
-    let fwd = (-eye).normalize_or_zero();
+    cage_patches_look(m, infos, eye, Vec3::ZERO, fov_y, screen_h_px)
+}
+
+/// `cage_patches` for a camera that looks at `target` instead of the origin (the real orbit camera). Same rules otherwise.
+fn cage_patches_look(m: &Mesh, infos: &[PatchSelfInfo], eye: Vec3, target: Vec3, fov_y: f32, screen_h_px: f32) -> Vec<SagePatch> {
+    let fwd = (target - eye).normalize_or_zero();
     let mut right = fwd.cross(Vec3::Y).normalize_or_zero();
     if right == Vec3::ZERO {
         right = Vec3::X;
@@ -4239,6 +4246,9 @@ struct State {
     ctrl_v2: bool,
     /// Selected SAGE experiment mode (key M). Only labels the HUD and the bench for now: the renderer does not use it yet.
     sage_mode: SageMode,
+    /// SAGE caps path (key Y, default off): the CPU plans per-patch level caps from the cage and writes the caps buffer.
+    sage_caps_on: bool,
+    sage_caps_st: sage_caps::CapsState,
     /// SAGE: draw patches with blend 0.25 instead of 0.75 (default off)
     blend_low: bool,
     ctrl_dq: f64,
@@ -4820,6 +4830,8 @@ impl State {
             phase2_stats: [0; 2],
             ctrl_v2: false,
             sage_mode: SageMode::Original,
+            sage_caps_on: false,
+            sage_caps_st: Default::default(),
             blend_low: false,
             ctrl_dq: 0.0,
             ctrl_step: 0.0,
@@ -5890,6 +5902,7 @@ impl State {
         match upload_mesh(&self.device, &mesh) {
             Ok(m) => {
                 self.mesh = m;
+                self.sage_caps_st.reset();
                 self.world_origin = glam::DVec3::ZERO;
                 self.page = vec![NO_TILE; self.mesh.patch_count as usize];
                 self.clear_undo();
@@ -6022,6 +6035,7 @@ impl State {
         self.queue.write_buffer(&g.ptable, 0, bytemuck::cast_slice(&page));
         self.page = page;
         self.mesh = g;
+        self.sage_caps_st.reset();
         self.clear_undo();
         self.deform_active = false;
         self.deform_grab.clear();
@@ -6094,6 +6108,7 @@ impl State {
             Action::ToggleLod => self.lod = !self.lod,
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
             Action::ToggleCtrlV2 => self.ctrl_v2 = !self.ctrl_v2,
+            Action::ToggleSageCaps => self.sage_caps_on = !self.sage_caps_on,
             Action::ToggleBlend025 => self.blend_low = !self.blend_low,
             Action::CycleSageMode => self.sage_mode = next_mode(self.sage_mode),
             Action::TogglePhase2 => {
@@ -6451,6 +6466,7 @@ impl State {
             vpr: [vx / w, vy / h, vw / w, vh / h],
             cfg4: cfg4_for(self.blend_low),
         };
+        self.update_sage_caps(eye, vh);
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
         if self.phase2 {
             // Phase 2 tests against the Hi-Z rebuilt from this frame: its view is this frame's, Hi-Z test forced on, no re-recording.
@@ -6554,6 +6570,8 @@ impl State {
             ui.textc(px, y + 7.0, 10.0, &gpu_hud_line(self.gpu_timer.as_ref().and_then(|t| t.last)), dim);
             y += 18.0;
             ui.textc(px, y + 7.0, 10.0, &sage_mode_hud_line(self.sage_mode), dim);
+            y += 18.0;
+            ui.textc(px, y + 7.0, 10.0, &self.sage_caps_st.hud(self.sage_caps_on, self.mesh.patch_count as usize), dim);
         }
 
         // view mode switcher
@@ -6744,6 +6762,8 @@ impl State {
             ui.toggle(ix, y, iwr, "Noise", self.noise, Action::ToggleNoise, accent);
             y += 30.0;
             ui.toggle(ix, y, iwr, "Budget controller v2", self.ctrl_v2, Action::ToggleCtrlV2, accent);
+            y += 30.0;
+            ui.toggle(ix, y, iwr, "SAGE caps (Y)", self.sage_caps_on, Action::ToggleSageCaps, accent);
             y += 30.0;
             ui.toggle(ix, y, iwr, "Patch blend 0.25 (J)", self.blend_low, Action::ToggleBlend025, accent);
         }
@@ -7226,6 +7246,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyD => s.apply(Action::ToggleNoise),
                         KeyCode::KeyV => s.apply(Action::ToggleVsync),
                         KeyCode::KeyK => s.apply(Action::ToggleCtrlV2),
+                        KeyCode::KeyY => s.apply(Action::ToggleSageCaps),
                         KeyCode::KeyM => s.apply(Action::CycleSageMode),
                         KeyCode::KeyJ => s.apply(Action::ToggleBlend025),
                         KeyCode::KeyC => s.apply(Action::ToggleCull),
