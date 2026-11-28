@@ -193,5 +193,13 @@
    "src/main.rs"
   ],
   "note": "display mode for error/importance/level; inspector explains priority terms of picked patch"
+ },
+ {
+  "key": "sage-step-lag",
+  "title": "SAGE temporal modes E/F: stop undershooting the budget (step limiter lag)",
+  "dirs": [
+   "src/main.rs"
+  ],
+  "note": "DECISIONS close-up: E/F use 66-80% of B's quads with 3-5x higher px error; try max_step by growth rate, equal-quads comparison vs B"
  }
 ]
