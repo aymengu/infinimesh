@@ -1504,6 +1504,20 @@ struct Button {
     action: Action,
 }
 
+/// Quad-budget feedback: coarsen fast when far over budget, slowly when slightly over, refine slowly when well under.
+fn next_lod_scale(scale: f32, drawn_quads: f64) -> f32 {
+    let f = if drawn_quads > QUAD_BUDGET * 2.0 {
+        1.3
+    } else if drawn_quads > QUAD_BUDGET {
+        1.06
+    } else if drawn_quads < QUAD_BUDGET * 0.6 {
+        0.92
+    } else {
+        1.0
+    };
+    (scale * f).clamp(1.0, 4096.0)
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -3886,14 +3900,7 @@ impl State {
             for l in 0..NL {
                 dq += self.stats[l * 5 + 1] as f64 * 4f64.powi(l as i32);
             }
-            if dq > QUAD_BUDGET * 2.0 {
-                self.lod_scale *= 1.3;
-            } else if dq > QUAD_BUDGET {
-                self.lod_scale *= 1.06;
-            } else if dq < QUAD_BUDGET * 0.6 {
-                self.lod_scale *= 0.92;
-            }
-            self.lod_scale = self.lod_scale.clamp(1.0, 4096.0);
+            self.lod_scale = next_lod_scale(self.lod_scale, dq);
         }
         let planes = frustum_planes(&vp);
         let mut pl = [[0.0f32; 4]; 5];
@@ -4737,4 +4744,46 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App { state: None, initial: std::env::args().nth(1) };
     el.run_app(&mut app).unwrap();
+}
+
+#[cfg(test)]
+mod lod_scale_tests {
+    use super::*;
+
+    /// Toy load: drawn quads fall as 1/scale^2 (edge length in px shrinks with scale).
+    fn load(scale: f32, base: f64) -> f64 {
+        base / (scale as f64 * scale as f64)
+    }
+
+    #[test]
+    fn converges_within_budget_band() {
+        for base in [3.0e6, 5.0e7, 1.0e9] {
+            let mut s = 1.0f32;
+            for _ in 0..200 {
+                s = next_lod_scale(s, load(s, base));
+            }
+            let q = load(s, base);
+            assert!(q <= QUAD_BUDGET * 1.2 && q >= QUAD_BUDGET * 0.5, "base {base}: quads {q}");
+        }
+    }
+
+    #[test]
+    fn stable_inside_band() {
+        let s = 7.0f32;
+        assert_eq!(next_lod_scale(s, QUAD_BUDGET * 0.8), s);
+        assert_eq!(next_lod_scale(s, QUAD_BUDGET), s);
+    }
+
+    #[test]
+    fn clamps() {
+        assert_eq!(next_lod_scale(1.0, 0.0), 1.0);
+        assert_eq!(next_lod_scale(4096.0, 1e12), 4096.0);
+    }
+
+    #[test]
+    fn direction_matches_load() {
+        assert!(next_lod_scale(10.0, QUAD_BUDGET * 3.0) > 12.9);
+        assert!(next_lod_scale(10.0, QUAD_BUDGET * 1.5) > 10.0);
+        assert!(next_lod_scale(10.0, QUAD_BUDGET * 0.1) < 10.0);
+    }
 }
