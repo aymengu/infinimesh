@@ -10568,3 +10568,69 @@ mod pick_features_tests {
         assert_eq!(pick_features(wgpu::Features::MULTI_DRAW_INDIRECT), wgpu::Features::MULTI_DRAW_INDIRECT);
     }
 }
+
+/// CPU mirror (f32, same operation order) of the uv expression in `vs_core` (src/shader.wgsl):
+/// `ntx = f32(lo) + f32(hi) * 2^32; uv = ntx / 2^d + (gi / r) / 2^d`. For tests/measurements only.
+#[allow(dead_code)]
+fn shader_uv_f32(tx: u64, ty: u64, d: u32, gi: u32, gj: u32, r: u32) -> [f32; 2] {
+    let n = |t: u64| (t & 0xFFFF_FFFF) as u32 as f32 + (t >> 32) as u32 as f32 * 4294967296.0;
+    let kk = (d as f32).exp2();
+    let uvt = [gi as f32 / r as f32, gj as f32 / r as f32];
+    [n(tx) / kk + uvt[0] / kk, n(ty) / kk + uvt[1] / kk]
+}
+
+/// f64 reference for `shader_uv_f32`.
+#[allow(dead_code)]
+fn shader_uv_f64(tx: u64, ty: u64, d: u32, gi: u32, gj: u32, r: u32) -> [f64; 2] {
+    let k = 2f64.powi(d as i32);
+    [(tx as f64 + gi as f64 / r as f64) / k, (ty as f64 + gj as f64 / r as f64) / k]
+}
+
+#[cfg(test)]
+mod uv_f32_error_tests {
+    use super::*;
+
+    /// Max uv error at quadtree depth `d` (tile level 9, r = 512), in units of the finest quad 2^-(d+9).
+    fn max_err_quads(d: u32) -> f64 {
+        let r = 1u32 << TILE_LEVEL;
+        let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ d as u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s >> 11
+        };
+        let mask = if d >= 63 { u64::MAX } else { (1u64 << d) - 1 };
+        let mut worst = 0f64;
+        for i in 0..2000u32 {
+            // include the far corner (tile index 2^d - 1, last vertex) where f32 uv in [0,1) is coarsest
+            let (tx, ty, gi, gj) = if i < 4 { (mask, mask, r, r) } else { (rnd() & mask, rnd() & mask, (rnd() % (r as u64 + 1)) as u32, (rnd() % (r as u64 + 1)) as u32) };
+            let a = shader_uv_f32(tx, ty, d, gi, gj, r);
+            let b = shader_uv_f64(tx, ty, d, gi, gj, r);
+            let quad = 2f64.powi(-(d as i32 + TILE_LEVEL as i32));
+            for k in 0..2 {
+                worst = worst.max((a[k] as f64 - b[k]).abs() / quad);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn uv_f32_error() {
+        eprintln!("depth total_level | max uv error in finest quads");
+        let mut first_bad = None;
+        let mut prev = 0f64;
+        for d in 0..=30u32 {
+            let e = max_err_quads(d);
+            eprintln!("{d} {} | {e:.3}", d + TILE_LEVEL as u32);
+            assert!(e.is_finite());
+            if first_bad.is_none() && e > 1.0 {
+                first_bad = Some(d);
+            }
+            if d == 0 {
+                assert!(e <= 1.0, "depth 0 must be exact to a finest quad, got {e}");
+            }
+            prev = prev.max(e);
+        }
+        eprintln!("first depth with error > 1 finest quad: {first_bad:?}, worst overall {prev:.1}");
+        assert!(first_bad.is_some(), "f32 uv must run out of precision somewhere in depth 0..=30");
+    }
+}
