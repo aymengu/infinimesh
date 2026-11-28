@@ -1678,6 +1678,33 @@ fn next_lod_scale_v2(scale: f32, drawn_quads: f64, gpu_ms: f32, p: &BudgetParams
     (scale * f.clamp(p.max_refine, p.max_coarsen)).clamp(1.0, 4096.0)
 }
 
+/// Bilinear weights of a quad corner order (0,0) (1,0) (1,1) (0,1), as in `eval_pos` of src/common.wgsl.
+#[allow(dead_code)]
+fn quad_weights(uv: (f32, f32)) -> [f32; 4] {
+    let (u, v) = uv;
+    [(1.0 - u) * (1.0 - v), u * (1.0 - v), u * v, (1.0 - u) * v]
+}
+
+/// CPU mirror of `eval_pos` in src/common.wgsl: bilinear point blended 0.75 towards the average of its projections onto the
+/// four corner tangent planes. Keep identical to the WGSL (reference for tests and the limit-surface error metric).
+#[allow(dead_code)]
+fn eval_pos_cpu(p: &[Vec3; 4], n: &[Vec3; 4], uv: (f32, f32)) -> Vec3 {
+    let w = quad_weights(uv);
+    let b = p[0] * w[0] + p[1] * w[1] + p[2] * w[2] + p[3] * w[3];
+    let mut ph = Vec3::ZERO;
+    for i in 0..4 {
+        ph += (b - (b - p[i]).dot(n[i]) * n[i]) * w[i];
+    }
+    b.lerp(ph, 0.75)
+}
+
+/// CPU mirror of `eval_nrm` in src/common.wgsl: normalised bilinear blend of the corner normals.
+#[allow(dead_code)]
+fn eval_nrm_cpu(n: &[Vec3; 4], uv: (f32, f32)) -> Vec3 {
+    let w = quad_weights(uv);
+    (n[0] * w[0] + n[1] * w[1] + n[2] * w[2] + n[3] * w[3]).normalize()
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -6839,6 +6866,60 @@ mod hiz_model_tests {
         let cull = include_str!("cull.wgsl");
         for t in ["ceil(log2(max(max(wpx, hpx), 1.0)))", "clamp(mip, 0, i32(u.cfg2.y) - 1)", "let dn = near / (dist - r);", "dn * 1.02 < hz"] {
             assert!(cull.contains(t), "cull.wgsl lost `{t}`");
+        }
+    }
+}
+
+#[cfg(test)]
+mod eval_pos_cpu_tests {
+    use super::*;
+
+    fn patch() -> ([Vec3; 4], [Vec3; 4]) {
+        let p = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.1, 1.0, 0.5), Vec3::new(0.0, 1.0, 0.1)];
+        let n = [
+            Vec3::new(0.1, 0.0, 1.0).normalize(),
+            Vec3::new(-0.2, 0.1, 1.0).normalize(),
+            Vec3::new(-0.1, -0.2, 1.0).normalize(),
+            Vec3::new(0.2, -0.1, 1.0).normalize(),
+        ];
+        (p, n)
+    }
+
+    #[test]
+    fn corners_return_corner_positions() {
+        let (p, n) = patch();
+        for (i, uv) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+            assert!((eval_pos_cpu(&p, &n, uv) - p[i]).length() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn edge_depends_only_on_its_two_corners() {
+        let (p, n) = patch();
+        let mut p2 = p;
+        let mut n2 = n;
+        p2[2] = Vec3::new(5.0, 7.0, -3.0);
+        p2[3] = Vec3::new(-4.0, 2.0, 9.0);
+        n2[2] = Vec3::new(1.0, 0.0, 0.0);
+        n2[3] = Vec3::new(0.0, 1.0, 0.0);
+        for k in 0..=8 {
+            let t = k as f32 / 8.0;
+            assert!((eval_pos_cpu(&p, &n, (t, 0.0)) - eval_pos_cpu(&p2, &n2, (t, 0.0))).length() < 1e-6);
+            assert!((eval_nrm_cpu(&n, (t, 0.0)) - eval_nrm_cpu(&n2, (t, 0.0))).length() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn shared_edge_of_two_patches_agrees() {
+        let (p, n) = patch();
+        // Neighbour shares edge p[1]-p[2] but traverses it in the opposite direction (its edge v=0 runs p[2] -> p[1]).
+        let q = [p[2], p[1], Vec3::new(2.0, 0.0, 0.3), Vec3::new(2.2, 1.0, 0.4)];
+        let m = [n[2], n[1], Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.1, 0.1, 1.0).normalize()];
+        for k in 0..=8 {
+            let t = k as f32 / 8.0;
+            let a = eval_pos_cpu(&p, &n, (1.0, t));
+            let b = eval_pos_cpu(&q, &m, (1.0 - t, 0.0));
+            assert!((a - b).length() < 1e-5, "t={t}");
         }
     }
 }
