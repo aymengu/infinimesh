@@ -1689,13 +1689,19 @@ fn quad_weights(uv: (f32, f32)) -> [f32; 4] {
 /// four corner tangent planes. Keep identical to the WGSL (reference for tests and the limit-surface error metric).
 #[allow(dead_code)]
 fn eval_pos_cpu(p: &[Vec3; 4], n: &[Vec3; 4], uv: (f32, f32)) -> Vec3 {
+    eval_pos_blend_cpu(p, n, uv, 0.75)
+}
+
+/// `eval_pos_cpu` with an explicit blend factor (0 = bilinear, 1 = full tangent-plane projection average).
+#[allow(dead_code)]
+fn eval_pos_blend_cpu(p: &[Vec3; 4], n: &[Vec3; 4], uv: (f32, f32), blend: f32) -> Vec3 {
     let w = quad_weights(uv);
     let b = p[0] * w[0] + p[1] * w[1] + p[2] * w[2] + p[3] * w[3];
     let mut ph = Vec3::ZERO;
     for i in 0..4 {
         ph += (b - (b - p[i]).dot(n[i]) * n[i]) * w[i];
     }
-    b.lerp(ph, 0.75)
+    b.lerp(ph, blend)
 }
 
 /// CPU mirror of `eval_nrm` in src/common.wgsl: normalised bilinear blend of the corner normals.
@@ -1736,6 +1742,42 @@ fn cc_limit_vertex(v: Vec3, edges: &[Vec3], faces: &[Vec3]) -> Option<(Vec3, Vec
         return None;
     }
     Some((pos, nrm.normalize()))
+}
+
+/// CPU mirror of `patch_s` in src/common.wgsl: largest absolute component of the two diagonals.
+#[allow(dead_code)]
+fn patch_s_cpu(p: &[Vec3; 4]) -> f32 {
+    let d0 = (p[2] - p[0]).abs();
+    let d1 = (p[3] - p[1]).abs();
+    d0.max_element().max(d1.max_element()) + 1e-30
+}
+
+/// Geometric error of `eval_pos_blend_cpu` against a reference surface (the limit surface or a known shape) sampled on an
+/// (grid+1)^2 uv lattice: returns (max, rms) distance divided by `patch_s_cpu` so patches of any size compare. Non-finite samples
+/// are skipped; no usable sample gives (0, 0). Pure metric for choosing blend factors, not wired.
+#[allow(dead_code)]
+fn patch_geom_error(p: &[Vec3; 4], n: &[Vec3; 4], blend: f32, grid: usize, reference: &dyn Fn((f32, f32)) -> Vec3) -> (f32, f32) {
+    let g = grid.max(1);
+    let (mut mx, mut sum, mut cnt) = (0.0f64, 0.0f64, 0usize);
+    for j in 0..=g {
+        for i in 0..=g {
+            let uv = (i as f32 / g as f32, j as f32 / g as f32);
+            let d = (eval_pos_blend_cpu(p, n, uv, blend) - reference(uv)).length() as f64;
+            if d.is_finite() {
+                mx = mx.max(d);
+                sum += d * d;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 {
+        return (0.0, 0.0);
+    }
+    let sc = patch_s_cpu(p) as f64;
+    (
+        if sc.is_finite() { (mx / sc) as f32 } else { 0.0 },
+        if sc.is_finite() { ((sum / cnt as f64).sqrt() / sc) as f32 } else { 0.0 },
+    )
 }
 
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
@@ -7000,5 +7042,53 @@ mod cc_limit_tests {
         assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::X, Vec3::Y], &[Vec3::ONE, Vec3::ONE]).is_none());
         assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::X; 3], &[Vec3::ONE; 2]).is_none());
         assert!(cc_limit_vertex(Vec3::ZERO, &[Vec3::ZERO; 4], &[Vec3::ZERO; 4]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod patch_geom_error_tests {
+    use super::*;
+
+    fn sphere_patch(lo: (f32, f32), hi: (f32, f32)) -> ([Vec3; 4], [Vec3; 4], impl Fn((f32, f32)) -> Vec3) {
+        let pt = |u: f32, v: f32| Vec3::new(0.3 + 0.8 * u, -0.4 + 0.8 * v, 1.0).normalize();
+        let c = [(lo.0, lo.1), (hi.0, lo.1), (hi.0, hi.1), (lo.0, hi.1)].map(|(u, v)| pt(u, v));
+        let r = move |uv: (f32, f32)| pt(lo.0 + (hi.0 - lo.0) * uv.0, lo.1 + (hi.1 - lo.1) * uv.1);
+        (c, c, r)
+    }
+
+    #[test]
+    fn flat_patch_has_zero_error() {
+        let p = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let n = [Vec3::Z; 4];
+        let bil = |uv: (f32, f32)| Vec3::new(uv.0, uv.1, 0.0);
+        let (mx, rms) = patch_geom_error(&p, &n, 0.75, 8, &bil);
+        assert!(mx < 1e-6 && rms < 1e-6, "{mx} {rms}");
+    }
+
+    #[test]
+    fn refining_a_sphere_patch_reduces_the_error() {
+        let (p, n, r) = sphere_patch((0.0, 0.0), (1.0, 1.0));
+        let (pc, nc, rc) = sphere_patch((0.0, 0.0), (0.5, 0.5));
+        let (e0, _) = patch_geom_error(&p, &n, 0.75, 8, &r);
+        let (e1, _) = patch_geom_error(&pc, &nc, 0.75, 8, &rc);
+        assert!(e0 > 0.0 && e1 < e0, "{e0} {e1}");
+    }
+
+    #[test]
+    fn tangent_blend_beats_plain_bilinear_on_a_sphere() {
+        let (p, n, r) = sphere_patch((0.0, 0.0), (1.0, 1.0));
+        let (e_bil, _) = patch_geom_error(&p, &n, 0.0, 8, &r);
+        let (e_blend, _) = patch_geom_error(&p, &n, 0.75, 8, &r);
+        assert!(e_blend < e_bil, "{e_blend} {e_bil}");
+    }
+
+    #[test]
+    fn degenerate_input_is_finite() {
+        let p = [Vec3::ZERO; 4];
+        let n = [Vec3::ZERO; 4];
+        let (mx, rms) = patch_geom_error(&p, &n, 0.75, 4, &|_| Vec3::ZERO);
+        assert!(mx.is_finite() && rms.is_finite());
+        let nan = patch_geom_error(&p, &n, 0.75, 4, &|_| Vec3::NAN);
+        assert_eq!(nan, (0.0, 0.0));
     }
 }
