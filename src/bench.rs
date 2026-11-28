@@ -117,6 +117,8 @@ pub fn bench_frames(mesh: &Mesh, path: &[BenchCam], viewport: (u32, u32)) -> Vec
 pub const BENCH_FRAMES: usize = 60;
 pub const BENCH_VIEWPORT: (u32, u32) = (1280, 720);
 const BENCH_TABLE_LEVEL: u32 = 5;
+/// The bench refines the cage to at least this many quads (the viewer's 200k would make the CPU-only run take minutes).
+pub const BENCH_MIN_PATCHES: usize = 1500;
 
 /// Parsed `--bench model.obj [out.csv]` command line.
 #[derive(Debug, PartialEq)]

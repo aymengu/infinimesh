@@ -7172,6 +7172,7 @@ fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if let Some(parsed) = bench::parse_bench_args(&argv) {
         let code = match parsed.and_then(|a| {
+            REFINE_MIN.store(bench::BENCH_MIN_PATCHES, Ordering::Relaxed);
             let mesh = load_obj(Path::new(&a.model))?;
             let csv = bench::run_bench(&mesh, bench::BENCH_FRAMES);
             match &a.out {
