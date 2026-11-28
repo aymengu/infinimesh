@@ -1835,6 +1835,30 @@ fn joint_score(geom_err_px: f32, pop_score: f32, gpu_ms: f32, w: &JointWeights) 
     (score, ok)
 }
 
+/// Catmull-Rom segment between p1 and p2, mirror of `cr4` in src/shader.wgsl.
+#[allow(dead_code)]
+fn cr4_cpu(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+}
+
+/// CPU mirror of `disp_tile` (with `dtex`/`crow`) in src/shader.wgsl: bicubic Catmull-Rom sample of a (d+1)^2 texel tile
+/// (row major, `texels[y * (d + 1) + x]`) at `uv`, taps clamped to the tile, times the patch scale `sc`. Pure model for the
+/// seam tests, not wired. Needs d >= 1 and texels.len() == (d+1)^2, otherwise returns 0.
+#[allow(dead_code)]
+fn disp_sample_cpu(texels: &[f32], d: u32, sc: f32, uv: (f32, f32)) -> f32 {
+    let s = d as usize + 1;
+    if d < 1 || texels.len() != s * s {
+        return 0.0;
+    }
+    let tex = |x: i32, y: i32| texels[y.clamp(0, d as i32) as usize * s + x.clamp(0, d as i32) as usize];
+    let (fx, fy) = (uv.0 * d as f32, uv.1 * d as f32);
+    let x0 = (fx as u32).min(d - 1) as i32;
+    let y0 = (fy as u32).min(d - 1) as i32;
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let row = |y: i32| cr4_cpu(tex(x0 - 1, y), tex(x0, y), tex(x0 + 1, y), tex(x0 + 2, y), tx);
+    cr4_cpu(row(y0 - 1), row(y0), row(y0 + 1), row(y0 + 2), ty) * sc
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7227,10 +7251,54 @@ mod joint_score_tests {
 
     #[test]
     fn v2_is_feasible_on_the_trace_and_pops_no_more_than_v1() {
-        let (f2, p2, c2) = run(true);
-        let (_f1, p1, c1) = run(false);
+        let (f2, p2, _) = run(true);
+        let (_, p1, _) = run(false);
         assert!(f2.iter().all(|&b| b), "v2 infeasible");
         assert!(p1 > 0.0, "trace too easy: v1 never moves");
         assert!(p2 <= p1 + 1e-3, "pop proxy v2 {p2} v1 {p1}");
+    }
+}
+
+#[cfg(test)]
+mod disp_sample_cpu_tests {
+    use super::*;
+
+    fn tile(d: u32) -> Vec<f32> {
+        let s = d as usize + 1;
+        (0..s * s).map(|i| ((i * 37 % 11) as f32 - 5.0) * 0.1).collect()
+    }
+
+    #[test]
+    fn lattice_points_return_the_texel_times_scale() {
+        let d = 8u32;
+        let t = tile(d);
+        for y in 0..=d {
+            for x in 0..=d {
+                let v = disp_sample_cpu(&t, d, 2.5, (x as f32 / d as f32, y as f32 / d as f32));
+                let want = t[(y * (d + 1) + x) as usize] * 2.5;
+                assert!((v - want).abs() < 1e-5, "({x},{y}) {v} {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_tile_is_constant_and_scaled() {
+        let d = 4u32;
+        let t = vec![0.3f32; 25];
+        for (u, v) in [(0.0, 0.0), (0.37, 0.81), (1.0, 1.0), (0.5, 1.0)] {
+            assert!((disp_sample_cpu(&t, d, 4.0, (u, v)) - 1.2).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn upper_edge_uses_the_last_texel_and_bad_input_is_zero() {
+        let d = 4u32;
+        let mut t = vec![0.0f32; 25];
+        for y in 0..5 {
+            t[y * 5 + 4] = 1.0;
+        }
+        assert!((disp_sample_cpu(&t, d, 1.0, (1.0, 0.25)) - 1.0).abs() < 1e-5);
+        assert_eq!(disp_sample_cpu(&t, 0, 1.0, (0.5, 0.5)), 0.0);
+        assert_eq!(disp_sample_cpu(&t[..10], d, 1.0, (0.5, 0.5)), 0.0);
     }
 }
