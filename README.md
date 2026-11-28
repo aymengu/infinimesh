@@ -15,6 +15,7 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
 - **Allocator and metrics (CPU, tested, mostly not yet wired to the renderer):** per-patch self-description (`PatchSelfInfo`), importance-weighted greedy
   benefit-per-cost level allocation, stop rules, temporal step limiting and visible-set hysteresis, and `run_sage_path`, which replays modes
   A original / B improved LOD / C self-describing / D perceptual / E temporal / F full SAGE on identical frames.
+- **Priority explanation (CPU, tested, not yet shown in a UI):** `explain_priority` returns the four multiplicative factors of the importance score (area, shape, motion, centre) and which one limits it; this is the data the planned per-patch inspector will display.
 - **Timing instrumentation (wired):** per-pass CPU encode times (`PassTimes`, HUD row `enc us ...`) and GPU cull/draw times from timestamp queries
   (`src/gpu_timer.rs`: 3-slot readback ring, never waits; HUD row `gpu cull .. draw .. ms`, `gpu n/a` when the adapter lacks `TIMESTAMP_QUERY`).
   With the "Budget controller v2" toggle (key K) the measured GPU time steers the LOD scale (8 ms target).
