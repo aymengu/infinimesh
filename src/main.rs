@@ -1564,6 +1564,25 @@ fn tile_error_px(edge_px: f32, level: u32, lmax: u32, curv: f32) -> f32 {
     curv * seg * seg * 0.125
 }
 
+/// Per-edge level with hysteresis. `want` = log2(max(edge_px / target_px, 1)) as in `lv_of` (before the ceil), `prev` = level used
+/// for this edge last frame, `band` in levels (>= 0). Plain `lv_of` gives ceil(want); `prev` is kept while it is still within `band`
+/// of that choice: prev - 1 - band < want <= prev + band. band 0 equals `lv_of`. Pure in (prev, want, band, cap): two patches sharing
+/// an edge get the same level only if they also share `prev`, so a real wiring must store `prev` per edge, never per tile (invariant 3).
+/// Not wired.
+#[allow(dead_code)]
+fn level_with_hysteresis(prev: u32, want: f32, band: f32, cap: u32) -> u32 {
+    let w = if want.is_nan() { 0.0 } else { want.max(0.0) };
+    let band = if band.is_nan() { 0.0 } else { band.max(0.0) };
+    let plain = (w.ceil() as u32).min(cap);
+    let p = prev.min(cap);
+    let pf = p as f32;
+    if w > pf - 1.0 - band && w <= pf + band {
+        p
+    } else {
+        plain
+    }
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -5593,6 +5612,71 @@ mod tile_error_tests {
         let (edge, target, curv) = (300.0f32, 4.0f32, 0.01f32);
         let l = (edge / target).log2().ceil() as u32;
         assert!(tile_error_px(edge, l, 24, curv) <= curv * target * target * 0.125 + 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod level_hysteresis_tests {
+    use super::*;
+
+    fn plain(w: f32, cap: u32) -> u32 {
+        (w.max(0.0).ceil() as u32).min(cap)
+    }
+
+    #[test]
+    fn band_zero_equals_plain_level() {
+        for i in 0..400 {
+            let w = i as f32 * 0.05;
+            for prev in 0..24 {
+                assert_eq!(level_with_hysteresis(prev, w, 0.0, 24), plain(w, 24), "w {w} prev {prev}");
+            }
+        }
+    }
+
+    #[test]
+    fn oscillation_inside_band_never_flips() {
+        let mut lv = 5;
+        let mut flips = 0;
+        for i in 0..200 {
+            let w = 4.9 + if i % 2 == 0 { 0.2 } else { -0.2 }; // straddles the 5 -> 6 edge
+            let n = level_with_hysteresis(lv, w, 0.3, 24);
+            flips += (n != lv) as u32;
+            lv = n;
+        }
+        assert_eq!(flips, 0);
+        // without hysteresis the same input flips every frame
+        let mut lp = 5;
+        let mut f0 = 0;
+        for i in 0..200 {
+            let w = 4.9 + if i % 2 == 0 { 0.2 } else { -0.2 };
+            let n = level_with_hysteresis(lp, w, 0.0, 24);
+            f0 += (n != lp) as u32;
+            lp = n;
+        }
+        assert!(f0 > 100);
+    }
+
+    #[test]
+    fn jump_outside_band_flips_once_then_holds() {
+        let mut lv = 5;
+        lv = level_with_hysteresis(lv, 8.4, 0.3, 24);
+        assert_eq!(lv, 9);
+        for _ in 0..10 {
+            assert_eq!(level_with_hysteresis(lv, 8.4, 0.3, 24), 9);
+        }
+    }
+
+    #[test]
+    fn shared_edge_same_inputs_same_level_and_cap_nan_safe() {
+        for prev in 0..30 {
+            for i in 0..100 {
+                let w = i as f32 * 0.31;
+                assert_eq!(level_with_hysteresis(prev, w, 0.25, 12), level_with_hysteresis(prev, w, 0.25, 12));
+                assert!(level_with_hysteresis(prev, w, 0.25, 12) <= 12);
+            }
+        }
+        assert_eq!(level_with_hysteresis(3, f32::NAN, 0.3, 24), 0);
+        assert_eq!(level_with_hysteresis(0, -2.0, f32::NAN, 24), 0);
     }
 }
 
