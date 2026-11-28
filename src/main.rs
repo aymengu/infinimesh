@@ -7198,7 +7198,7 @@ fn main() {
         let code = match parsed.and_then(|a| {
             REFINE_MIN.store(bench::BENCH_MIN_PATCHES, Ordering::Relaxed);
             let mesh = load_obj(Path::new(&a.model))?;
-            let csv = bench::run_bench_budget(&mesh, bench::BENCH_FRAMES, a.budget);
+            let csv = bench::run_bench_cfg(&mesh, bench::BENCH_FRAMES, a.budget, a.radius);
             match &a.out {
                 Some(o) => std::fs::write(o, &csv).map_err(|e| format!("write {o}: {e}")),
                 None => {

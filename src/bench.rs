@@ -2,7 +2,7 @@
 //! Everything here is pure and deterministic (no RNG, no clock) so two runs see identical conditions.
 #![allow(dead_code)]
 
-use super::{eval_pos_blend_cpu, measured_level_errors, mesh_self_infos, run_sage_path, visual_importance, Mesh, SageFrameMetrics, SageMode, SagePatch, SageRunConfig};
+use super::{eval_pos_blend_cpu, measured_level_errors, mesh_self_infos, visual_importance, Mesh, SageFrameMetrics, SageMode, SagePatch, SageRunConfig};
 use glam::{Mat4, Vec3, Vec4};
 
 /// One camera of the bench path: looks from `eye` at `target`.
@@ -134,7 +134,9 @@ pub const BENCH_MIN_PATCHES: usize = 1500;
 
 /// Default budget of the bench: quads per cage quad (16 = exactly level 2, see DECISIONS "mode A pop = 0").
 pub const BENCH_BUDGET_PER_QUAD: f64 = 16.0;
-const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD]";
+/// Default orbit radius in half bounding-box diagonals.
+pub const BENCH_RADIUS: f32 = 2.5;
+const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD] [--radius HALF_DIAGONALS]";
 
 /// Parsed `--bench model.obj [out.csv] [--budget N]` command line.
 #[derive(Debug, PartialEq)]
@@ -143,6 +145,8 @@ pub struct BenchArgs {
     pub out: Option<String>,
     /// Quads per cage quad (finite, >= 1); default `BENCH_BUDGET_PER_QUAD`.
     pub budget: f64,
+    /// Orbit radius in half bounding-box diagonals (finite, > 0); default `BENCH_RADIUS`.
+    pub radius: f32,
 }
 
 /// `args` as given by `std::env::args()` (program name first). None when the command is not `--bench`; Some(Err) when the
@@ -152,6 +156,7 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
         return None;
     }
     let mut budget = BENCH_BUDGET_PER_QUAD;
+    let mut radius = BENCH_RADIUS;
     let mut pos: Vec<&String> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -161,13 +166,19 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
                 None => return Some(Err(format!("--budget needs a number >= 1; {BENCH_USAGE}"))),
             }
             i += 2;
+        } else if args[i] == "--radius" {
+            match args.get(i + 1).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+                Some(v) => radius = v,
+                None => return Some(Err(format!("--radius needs a number > 0; {BENCH_USAGE}"))),
+            }
+            i += 2;
         } else {
             pos.push(&args[i]);
             i += 1;
         }
     }
     Some(match (pos.first(), pos.get(1), pos.get(2)) {
-        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget }),
+        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget, radius }),
         (None, ..) => Err(BENCH_USAGE.to_string()),
         _ => Err(format!("too many arguments; {BENCH_USAGE}")),
     })
@@ -185,6 +196,12 @@ pub fn run_bench(mesh: &Mesh, frames: usize) -> String {
 
 /// `run_bench` with the budget in quads per cage quad (`--budget`); everything else identical.
 pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) -> String {
+    run_bench_cfg(mesh, frames, quads_per_cage_quad, BENCH_RADIUS)
+}
+
+/// `run_bench_budget` with the orbit radius in half bounding-box diagonals (`--radius`; a small value fills the screen with
+/// few patches, so their screen-space error is larger).
+pub fn run_bench_cfg(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radius: f32) -> String {
     if mesh.quads.is_empty() || mesh.pos.is_empty() {
         return bench_report_csv(&[]);
     }
@@ -194,7 +211,7 @@ pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) ->
         hi = hi.max(*p);
     }
     let (centre, half_diag) = ((lo + hi) * 0.5, ((hi - lo) * 0.5).length().max(1e-6));
-    let path = bench_camera_path(frames, half_diag * 2.5, centre);
+    let path = bench_camera_path(frames, half_diag * radius, centre);
     let (patch_frames, px) = bench_frames_px(mesh, &path, BENCH_VIEWPORT);
     let tabs: Vec<Vec<f32>> = mesh
         .quads
@@ -291,6 +308,7 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run_sage_path;
 
     #[test]
     fn bench_camera_path_deterministic_closed_bounded() {
@@ -385,12 +403,16 @@ mod tests {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_bench_args(&a(&["x"])), None);
         assert_eq!(parse_bench_args(&a(&["x", "m.obj"])), None);
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0 })));
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0 })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0, radius: 2.5 })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0, radius: 2.5 })));
         let b = parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "24", "o.csv"])).unwrap().unwrap();
         assert_eq!((b.budget, b.out.as_deref()), (24.0, Some("o.csv")));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "0.5"])), Some(Err(_))));
+        let r = parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius", "0.9"])).unwrap().unwrap();
+        assert_eq!((r.radius, r.budget), (0.9, 16.0));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius", "0"])), Some(Err(_))));
+        assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--radius"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench"])), Some(Err(_))));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "a", "b", "c"])), Some(Err(_))));
     }
@@ -490,5 +512,17 @@ mod tests {
         assert!(r[0].err_px_max >= r[0].err_px_mean);
         let none = crate::run_sage_path_px(SageMode::ImprovedLod, &frames, &tabs, &cfg, None);
         assert_eq!((none[0].err_px_mean, none[0].err_px_max), (0.0, 0.0));
+    }
+
+    #[test]
+    fn default_radius_reproduces_run_bench_and_close_up_differs() {
+        let n = |x: f32, y: f32, z: f32| Vec3::new(x, y, z).normalize();
+        let pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.2)];
+        let nrm = vec![n(0.0, 0.0, 1.0), n(0.3, 0.0, 1.0), n(0.3, 0.3, 1.0), n(0.0, 0.3, 1.0)];
+        let m = Mesh { pos, nrm, quads: vec![[0, 1, 2, 3]] };
+        // drop cpu_ms (column 6) which varies between runs
+        let strip = |csv: String| csv.lines().map(|l| l.split(',').enumerate().filter(|(i, _)| *i != 6).map(|(_, c)| c).collect::<Vec<_>>().join(",")).collect::<Vec<_>>();
+        assert_eq!(strip(run_bench(&m, 4)), strip(run_bench_cfg(&m, 4, BENCH_BUDGET_PER_QUAD, BENCH_RADIUS)));
+        assert_ne!(strip(run_bench(&m, 4)), strip(run_bench_cfg(&m, 4, BENCH_BUDGET_PER_QUAD, 0.9)));
     }
 }
