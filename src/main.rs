@@ -10981,3 +10981,77 @@ mod refine_switch_tests {
         eprintln!("quads {} / {}: old {:?}, new {:?}", old.quads.len(), new.quads.len(), t1 - t0, t2 - t1);
     }
 }
+
+/// Dominant spatial frequency of a `res x res` displacement tile, in periods per tile (0 for flat or too small tiles).
+/// Per axis: take the second difference of each row (column) after removing its mean; for a pure sine of `k` periods the
+/// ratio rms(second diff) / rms(value) is exactly `2 - 2cos(2*pi*k*h)` (h = 1/(res-1)), so `k = acos(1 - ratio/2) / (2*pi*h)`.
+/// Energy-weighted over all rows/columns; non-finite texels count as 0. Returns the larger of the two axes.
+#[allow(dead_code)]
+fn detail_frequency(tile: &[f32], res: usize) -> f32 {
+    if res < 3 || tile.len() != res * res {
+        return 0.0;
+    }
+    let t: Vec<f64> = tile.iter().map(|&x| if x.is_finite() { x as f64 } else { 0.0 }).collect();
+    let axis = |at: &dyn Fn(usize, usize) -> f64| -> f64 {
+        let (mut e2, mut ev) = (0.0f64, 0.0f64);
+        for a in 0..res {
+            let mean = (0..res).map(|b| at(a, b)).sum::<f64>() / res as f64;
+            for b in 0..res {
+                let v = at(a, b) - mean;
+                ev += v * v;
+            }
+            for b in 1..res - 1 {
+                let s = at(a, b - 1) - 2.0 * at(a, b) + at(a, b + 1);
+                e2 += s * s;
+            }
+        }
+        if ev <= 1e-24 {
+            return 0.0;
+        }
+        // e2 sums res-2 samples per line, ev sums res: rescale to per-sample means
+        let ratio = ((e2 / (res - 2) as f64) / (ev / res as f64)).sqrt().clamp(0.0, 4.0);
+        (1.0 - ratio / 2.0).clamp(-1.0, 1.0).acos() / (std::f64::consts::TAU / (res - 1) as f64)
+    };
+    let kx = axis(&|row, col| t[row * res + col]);
+    let ky = axis(&|col, row| t[row * res + col]);
+    kx.max(ky) as f32
+}
+
+#[cfg(test)]
+mod detail_frequency_tests {
+    use super::*;
+
+    fn sine_tile(res: usize, kx: f32, ky: f32, amp: f32) -> Vec<f32> {
+        (0..res * res)
+            .map(|i| {
+                let (x, y) = ((i % res) as f32 / (res - 1) as f32, (i / res) as f32 / (res - 1) as f32);
+                amp * ((std::f32::consts::TAU * kx * x + 0.3).sin() * (kx > 0.0) as u32 as f32 + (std::f32::consts::TAU * ky * y).sin() * (ky > 0.0) as u32 as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detail_frequency_recovers_sine_frequency() {
+        for k in [1.0f32, 4.0, 10.0] {
+            let f = detail_frequency(&sine_tile(65, k, 0.0, 0.2), 65);
+            assert!((f - k).abs() <= 0.15 * k, "k={k} estimated {f}");
+            let g = detail_frequency(&sine_tile(65, 0.0, k, 0.2), 65);
+            assert!((g - k).abs() <= 0.15 * k, "k={k} y estimated {g}");
+        }
+        // separable mix: dominant axis wins
+        let m = detail_frequency(&sine_tile(65, 3.0, 8.0, 0.2), 65);
+        assert!((m - 8.0).abs() <= 1.2, "mixed estimated {m}");
+    }
+
+    #[test]
+    fn detail_frequency_flat_nan_and_amplitude_invariance() {
+        assert_eq!(detail_frequency(&vec![0.0; 65 * 65], 65), 0.0);
+        assert_eq!(detail_frequency(&vec![0.7; 65 * 65], 65), 0.0);
+        assert_eq!(detail_frequency(&vec![f32::NAN; 65 * 65], 65), 0.0);
+        assert_eq!(detail_frequency(&[0.0; 4], 2), 0.0);
+        let (a, b) = (detail_frequency(&sine_tile(65, 4.0, 0.0, 0.01), 65), detail_frequency(&sine_tile(65, 4.0, 0.0, 3.0), 65));
+        assert!((a - b).abs() < 1e-2, "amplitude must not change the frequency ({a} vs {b})");
+        let f: Vec<f32> = [1.0f32, 2.0, 4.0, 8.0, 12.0].iter().map(|&k| detail_frequency(&sine_tile(65, k, 0.0, 0.2), 65)).collect();
+        assert!(f.windows(2).all(|w| w[0] < w[1]), "monotone in frequency: {f:?}");
+    }
+}
