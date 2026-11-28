@@ -2219,6 +2219,82 @@ fn distance_lod_levels(patches: &[SagePatch], quad_budget: f64) -> Vec<u32> {
     at(lo)
 }
 
+/// Utility margin factor of `allocate_levels_stable`: a step must clear the allocator's marginal utility by this factor.
+const STABLE_MARGIN: f64 = 1.0;
+
+/// SAGE temporal stability. `lambda` = the lowest `refine_utility` the plain allocator accepted (its price per quad). A patch
+/// moves from its `prev` level toward the plain target by at most `max_step` levels per frame, and only with a utility margin:
+/// going up needs the step's utility >= lambda * (1 + STABLE_MARGIN), going down needs the undone step's utility
+/// < lambda / (1 + STABLE_MARGIN); otherwise it holds `prev`. The budget stays a hard limit: if holding overshoots
+/// `quad_budget`, the steps with the lowest utility are undone first, even if that breaks `max_step`; spare budget is filled
+/// with the best steps toward the target (within `max_step`, margin ignored). `prev` of a different
+/// length than `patches` is ignored (plain allocation). Deterministic. Not wired.
+#[allow(dead_code)]
+fn allocate_levels_stable(prev: &[u32], patches: &[SagePatch], quad_budget: f64, max_step: u32) -> Vec<u32> {
+    let target = allocate_levels(patches, quad_budget);
+    if prev.len() != patches.len() {
+        return target;
+    }
+    let util = |i: usize, l: u32| refine_utility(&patches[i].info, l, patches[i].importance);
+    let lambda = (0..patches.len()).filter(|&i| target[i] > 0).map(|i| util(i, target[i] - 1)).fold(f64::INFINITY, f64::min);
+    let lambda = if lambda.is_finite() { lambda } else { 0.0 };
+    let mut levels: Vec<u32> = (0..patches.len())
+        .map(|i| {
+            let p = prev[i].min(TILE_LEVEL as u32);
+            let cand = target[i].clamp(p.saturating_sub(max_step), (p + max_step).min(TILE_LEVEL as u32));
+            if cand > p && util(i, p) >= lambda * (1.0 + STABLE_MARGIN) {
+                cand
+            } else if cand < p && util(i, p - 1) < lambda / (1.0 + STABLE_MARGIN) {
+                cand
+            } else {
+                p
+            }
+        })
+        .collect();
+    let mut used = levels_quads(&levels).max(patches.len() as f64);
+    if used > quad_budget {
+        let mut heap = std::collections::BinaryHeap::new();
+        let push = |heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<RefineStep>>, idx: usize, level: u32| {
+            if level > 0 {
+                let p = &patches[idx];
+                heap.push(std::cmp::Reverse(RefineStep { utility: refine_utility(&p.info, level - 1, p.importance), idx, level: level - 1 }));
+            }
+        };
+        for i in 0..levels.len() {
+            push(&mut heap, i, levels[i]);
+        }
+        while used > quad_budget {
+            let Some(std::cmp::Reverse(s)) = heap.pop() else { break };
+            used -= level_quads(s.level + 1) - level_quads(s.level);
+            levels[s.idx] = s.level;
+            push(&mut heap, s.idx, s.level);
+        }
+    }
+    // Spare budget (held patches under-use it): fill toward the target with the best steps, still within `max_step` of prev.
+    if used < quad_budget {
+        let room = |i: usize, l: u32| l < target[i] && l < (prev[i].min(TILE_LEVEL as u32) + max_step).min(TILE_LEVEL as u32);
+        let mut heap = std::collections::BinaryHeap::new();
+        for i in 0..levels.len() {
+            let u = util(i, levels[i]);
+            if room(i, levels[i]) && u > 0.0 {
+                heap.push(RefineStep { utility: u, idx: i, level: levels[i] });
+            }
+        }
+        while let Some(s) = heap.pop() {
+            let extra = level_quads(s.level + 1) - level_quads(s.level);
+            if used + extra <= quad_budget {
+                used += extra;
+                levels[s.idx] = s.level + 1;
+                let u = util(s.idx, s.level + 1);
+                if room(s.idx, s.level + 1) && u > 0.0 {
+                    heap.push(RefineStep { utility: u, idx: s.idx, level: s.level + 1 });
+                }
+            }
+        }
+    }
+    levels
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8176,5 +8252,95 @@ mod sage_allocator_tests {
         let l = allocate_levels(&p, 1e12);
         assert!(l.iter().all(|&x| x <= TILE_LEVEL as u32));
         assert_eq!(allocate_levels(&p, 5_000.0), allocate_levels(&p, 5_000.0));
+    }
+}
+
+#[cfg(test)]
+mod sage_stable_tests {
+    use super::*;
+
+    fn base(n: usize) -> Vec<SagePatch> {
+        let mut s = 7u64;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        (0..n)
+            .map(|_| SagePatch {
+                info: PatchSelfInfo { geom_err: 0.05 + 4.0 * r() * r(), disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 },
+                importance: 0.1 + 0.9 * r(),
+                distance: 1.0 + 60.0 * r(),
+            })
+            .collect()
+    }
+
+    /// Slowly moving camera: distances drift and importance wobbles a little each frame.
+    fn frame(b: &[SagePatch], t: usize) -> Vec<SagePatch> {
+        b.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ph = i as f32 * 0.37 + t as f32 * 0.05;
+                SagePatch { distance: p.distance * (1.0 + 0.1 * ph.sin()), importance: (p.importance * (1.0 + 0.15 * (ph * 3.1).cos())).clamp(0.0, 1.0), ..*p }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stable_pops_less_with_error_within_10_percent() {
+        let b = base(300);
+        let budget = 40_000.0;
+        let (mut plain_prev, mut stab_prev): (Vec<u32>, Vec<u32>) = (vec![], vec![]);
+        let (mut pop_p, mut pop_s, mut err_p, mut err_s) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for t in 0..60 {
+            let f = frame(&b, t);
+            let areas: Vec<f32> = f.iter().map(|p| 1000.0 / (p.distance * p.distance)).collect();
+            let plain = allocate_levels(&f, budget);
+            let stab = allocate_levels_stable(&stab_prev, &f, budget, 1);
+            assert!(levels_quads(&stab) <= budget, "frame {t}");
+            if t > 0 {
+                pop_p += pop_score(&plain_prev, &plain, &areas) as f64;
+                pop_s += pop_score(&stab_prev, &stab, &areas) as f64;
+                err_p += weighted_error(&f, &plain);
+                err_s += weighted_error(&f, &stab);
+            }
+            plain_prev = plain;
+            stab_prev = stab;
+        }
+        assert!(pop_s < pop_p, "pop stable {pop_s} vs plain {pop_p}");
+        assert!(err_s <= err_p * 1.10, "error stable {err_s} vs plain {err_p}");
+    }
+
+    #[test]
+    fn step_limit_holds_when_budget_is_not_binding() {
+        let f = base(100);
+        let prev = vec![0u32; 100];
+        let l = allocate_levels_stable(&prev, &f, 1e12, 2);
+        assert!(l.iter().all(|&x| x <= 2));
+        let l2 = allocate_levels_stable(&l, &f, 1e12, 2);
+        assert!(l2.iter().zip(&l).all(|(a, b)| a.abs_diff(*b) <= 2));
+    }
+
+    #[test]
+    fn static_scene_converges_and_then_stops_changing() {
+        let f = base(100);
+        let plain = allocate_levels(&f, 30_000.0);
+        let mut l = vec![0u32; 100];
+        for _ in 0..TILE_LEVEL + 2 {
+            l = allocate_levels_stable(&l, &f, 30_000.0, 1);
+        }
+        let next = allocate_levels_stable(&l, &f, 30_000.0, 1);
+        assert_eq!(l, next);
+        assert!(weighted_error(&f, &l) <= weighted_error(&f, &plain) * 1.10);
+    }
+
+    #[test]
+    fn budget_is_a_hard_limit_and_bad_prev_falls_back() {
+        let f = base(100);
+        let high = vec![TILE_LEVEL as u32; 100];
+        for budget in [100.0, 5_000.0, 80_000.0] {
+            assert!(levels_quads(&allocate_levels_stable(&high, &f, budget, 1)) <= budget);
+        }
+        assert_eq!(allocate_levels_stable(&[1, 2], &f, 9_000.0, 1), allocate_levels(&f, 9_000.0));
+        assert!(allocate_levels_stable(&[], &[], 10.0, 1).is_empty());
     }
 }
