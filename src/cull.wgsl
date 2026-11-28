@@ -110,11 +110,13 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
       let x1 = i32(min(maxx * dim.x, dim.x - 1.0));
       let y0 = i32(min(miny * dim.y, dim.y - 1.0));
       let y1 = i32(min(maxy * dim.y, dim.y - 1.0));
-      let d0 = textureLoad(hiz, vec2<i32>(x0, y0), mip).r;
-      let d1 = textureLoad(hiz, vec2<i32>(x1, y0), mip).r;
-      let d2 = textureLoad(hiz, vec2<i32>(x0, y1), mip).r;
-      let d3 = textureLoad(hiz, vec2<i32>(x1, y1), mip).r;
-      let hz = min(min(d0, d1), min(d2, d3));
+      var hz = textureLoad(hiz, vec2<i32>(x0, y0), mip).r;
+      if (x1 != x0 || y1 != y0) {
+        let d1 = textureLoad(hiz, vec2<i32>(x1, y0), mip).r;
+        let d2 = textureLoad(hiz, vec2<i32>(x0, y1), mip).r;
+        let d3 = textureLoad(hiz, vec2<i32>(x1, y1), mip).r;
+        hz = min(min(hz, d1), min(d2, d3));
+      }
       let dn = near / (dist - r);
       if (dn * 1.02 < hz) {
         return;
