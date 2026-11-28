@@ -10,6 +10,7 @@ struct U {
   cfg2: vec4<f32>,
   cfg3: vec4<f32>,
   vpr: vec4<f32>,
+  cfg4: vec4<f32>,
 };
 
 fn vp_(i: u32) -> vec3<f32> {
