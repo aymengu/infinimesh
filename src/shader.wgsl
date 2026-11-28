@@ -48,6 +48,14 @@ fn crow(b: u32, xi: i32, y: i32, d: i32, t: f32) -> f32 {
 
 
 fn disp_at(pid: u32, uv: vec2<f32>) -> f32 {
+  let tile = ptable[pid];
+  if (tile == 0xFFFFFFFFu) {
+    return 0.0;
+  }
+  return disp_tile(tile, patch_s(pid), uv);
+}
+
+fn disp_tile(tile: u32, sc: f32, uv: vec2<f32>) -> f32 {
   let d = u32(u.cfg0.z);
   let s = d + 1u;
   let fx = uv.x * f32(d);
@@ -56,15 +64,11 @@ fn disp_at(pid: u32, uv: vec2<f32>) -> f32 {
   let y0 = min(u32(fy), d - 1u);
   let tx = fx - f32(x0);
   let ty = fy - f32(y0);
-  let tile = ptable[pid];
-  if (tile == 0xFFFFFFFFu) {
-    return 0.0;
-  }
   let b = tile * ((s * s + 1u) & ~1u);
   let di = i32(d);
   let xi = i32(x0);
   let yi = i32(y0);
-  return cr4(crow(b, xi, yi - 1, di, tx), crow(b, xi, yi, di, tx), crow(b, xi, yi + 1, di, tx), crow(b, xi, yi + 2, di, tx), ty) * patch_s(pid);
+  return cr4(crow(b, xi, yi - 1, di, tx), crow(b, xi, yi, di, tx), crow(b, xi, yi + 1, di, tx), crow(b, xi, yi + 2, di, tx), ty) * sc;
 }
 
 fn snap(i: u32, l: u32, e: u32) -> u32 {
@@ -100,11 +104,15 @@ fn unit_safe(v: vec3<f32>) -> vec3<f32> {
 }
 
 
-fn tang(pid: u32, a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
+fn tang(pid: u32, tile: u32, sc: f32, a: vec2<f32>, b: vec2<f32>) -> vec3<f32> {
   let pa = eval_pos(pid, a);
   let pb = eval_pos(pid, b);
-  var da = disp_at(pid, a);
-  var db = disp_at(pid, b);
+  var da = 0.0;
+  var db = 0.0;
+  if (tile != 0xFFFFFFFFu) {
+    da = disp_tile(tile, sc, a);
+    db = disp_tile(tile, sc, b);
+  }
   if (u.cfg1.x > 0.5) {
     da = da + u.cfg1.y * noise_d(pa);
     db = db + u.cfg1.y * noise_d(pb);
@@ -125,6 +133,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
   let nty = f32(inst.w) + f32((inst.y >> 27u) | ((xh >> 3u) << 5u)) * 4294967296.0;
   let kk = exp2(f32(nd));
   let pid = inst.x & 0x3FFFFFFu;
+  let tile = ptable[pid];
+  var sc = 0.0;
+  if (tile != 0xFFFFFFFFu) {
+    sc = patch_s(pid);
+  }
   let el = inst.y;
   let e0 = el & 15u;
   let e1 = (el >> 4u) & 15u;
@@ -150,14 +163,17 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
   let uv = vec2<f32>(ntx, nty) / kk + uvt / kk;
   let pos = eval_pos(pid, uv);
   let n = eval_nrm(pid, uv);
-  var dd = disp_at(pid, uv);
+  var dd = 0.0;
+  if (tile != 0xFFFFFFFFu) {
+    dd = disp_tile(tile, sc, uv);
+  }
   if (u.cfg1.x > 0.5) {
     dd = dd + u.cfg1.y * noise_d(pos);
   }
   let p = pos + n * dd;
   let eps = 3.0 / f32(u32(u.cfg0.z));
-  let tu = unit_safe(tang(pid, vec2<f32>(min(uv.x + eps, 1.0), uv.y), vec2<f32>(max(uv.x - eps, 0.0), uv.y)));
-  let tv = unit_safe(tang(pid, vec2<f32>(uv.x, min(uv.y + eps, 1.0)), vec2<f32>(uv.x, max(uv.y - eps, 0.0))));
+  let tu = unit_safe(tang(pid, tile, sc, vec2<f32>(min(uv.x + eps, 1.0), uv.y), vec2<f32>(max(uv.x - eps, 0.0), uv.y)));
+  let tv = unit_safe(tang(pid, tile, sc, vec2<f32>(uv.x, min(uv.y + eps, 1.0)), vec2<f32>(uv.x, max(uv.y - eps, 0.0))));
   let cr = cross(tu, tv);
   let gnrm = select(n, cr * inverseSqrt(max(dot(cr, cr), 1e-30)), dot(cr, cr) > 1e-30);
 
