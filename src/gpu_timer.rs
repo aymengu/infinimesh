@@ -22,6 +22,143 @@ pub fn stage_ms(t: [u64; 4], period_ns: f32) -> Option<(f64, f64)> {
     Some((c, d))
 }
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Slot {
+    Idle,
+    Submitted,
+    Mapping,
+}
+
+/// Timestamp QuerySet + resolve buffer + ring of readback buffers. Never blocks: a slot is only written when Idle, mapped with
+/// `map_async` one frame cycle later and collected after a `Maintain::Poll` once its callback fired.
+pub struct GpuTimer {
+    qs: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    rb: Vec<wgpu::Buffer>,
+    flag: Vec<Arc<AtomicU8>>, // 0 pending, 1 mapped ok, 2 map failed
+    state: Vec<Slot>,
+    frame: u64,
+    cur: Option<usize>,
+    period_ns: f32,
+    /// Latest (cull_ms, draw_ms), None until the first readback completes.
+    pub last: Option<(f64, f64)>,
+}
+
+impl GpuTimer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let size = QUERIES as u64 * 8;
+        let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stage_ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ts_resolve"),
+            size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rb = (0..RING)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ts_readback"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        GpuTimer {
+            qs,
+            resolve,
+            rb,
+            flag: (0..RING).map(|_| Arc::new(AtomicU8::new(0))).collect(),
+            state: vec![Slot::Idle; RING],
+            frame: 0,
+            cur: None,
+            period_ns: queue.get_timestamp_period(),
+            last: None,
+        }
+    }
+
+    /// Picks this frame's write slot; None (no timing this frame) when it is still in flight.
+    pub fn begin_frame(&mut self) -> Option<usize> {
+        let (w, _) = ring_slot(self.frame, RING);
+        self.cur = if self.state[w] == Slot::Idle { Some(w) } else { None };
+        self.cur
+    }
+
+    fn writes(&self, b: u32, e: u32) -> Option<(&wgpu::QuerySet, u32, u32)> {
+        self.cur.map(|_| (&self.qs, b, e))
+    }
+    /// First cull pass of the frame: writes the cull begin stamp.
+    pub fn cull_first(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.writes(0, 1).map(|(q, b, _)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: None })
+    }
+    /// Last cull pass: writes the cull end stamp.
+    pub fn cull_last(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.writes(0, 1).map(|(q, _, e)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(e) })
+    }
+    /// The only cull pass (non-queue path): both stamps.
+    pub fn cull_only(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.writes(0, 1).map(|(q, b, e)| wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(e) })
+    }
+    /// Main draw pass: both draw stamps.
+    pub fn draw(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.writes(2, 3).map(|(q, b, e)| wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(b), end_of_pass_write_index: Some(e) })
+    }
+
+    /// Resolves the four stamps and copies them into this frame's readback slot (outside any pass, after the draw pass).
+    pub fn resolve(&self, enc: &mut wgpu::CommandEncoder) {
+        if let Some(w) = self.cur {
+            enc.resolve_query_set(&self.qs, 0..QUERIES, &self.resolve, 0);
+            enc.copy_buffer_to_buffer(&self.resolve, 0, &self.rb[w], 0, QUERIES as u64 * 8);
+        }
+    }
+
+    /// Call right after `queue.submit`: marks this frame's slot submitted, advances the frame and starts mapping the oldest
+    /// submitted slot. Does not wait.
+    pub fn after_submit(&mut self) {
+        if let Some(w) = self.cur.take() {
+            self.state[w] = Slot::Submitted;
+        }
+        let (_, r) = ring_slot(self.frame, RING);
+        if self.state[r] == Slot::Submitted {
+            let f = self.flag[r].clone();
+            f.store(0, Ordering::SeqCst);
+            self.rb[r].slice(..).map_async(wgpu::MapMode::Read, move |res| f.store(if res.is_ok() { 1 } else { 2 }, Ordering::SeqCst));
+            self.state[r] = Slot::Mapping;
+        }
+        self.frame += 1;
+    }
+
+    /// Call after `Device::poll(Maintain::Poll)`: reads every slot whose map completed and updates `last`.
+    pub fn collect(&mut self) {
+        for i in 0..RING {
+            if self.state[i] != Slot::Mapping {
+                continue;
+            }
+            match self.flag[i].load(Ordering::SeqCst) {
+                1 => {
+                    let mut t = [0u64; QUERIES as usize];
+                    {
+                        let data = self.rb[i].slice(..).get_mapped_range();
+                        for (k, c) in data.chunks_exact(8).take(t.len()).enumerate() {
+                            t[k] = u64::from_le_bytes(c.try_into().unwrap());
+                        }
+                    }
+                    self.rb[i].unmap();
+                    if let Some(v) = stage_ms(t, self.period_ns) {
+                        self.last = Some(v);
+                    }
+                    self.state[i] = Slot::Idle;
+                }
+                2 => self.state[i] = Slot::Idle,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
