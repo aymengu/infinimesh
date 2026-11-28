@@ -2724,6 +2724,10 @@ struct SageFrameMetrics {
     /// Level changes (|delta|, every patch weighs 1) summed over patches visible in BOTH this and the previous frame, so patches
     /// entering or leaving the view do not count; 0 on the first frame. Last CSV column (`pop_vis`).
     pop_vis: f32,
+    /// Screen-space error in px over the visible patches: `tabs[i][level] * size_px[i]` (patch-relative error x projected patch
+    /// edge length), mean and max; 0 when no pixel sizes were given. Last two CSV columns.
+    err_px_mean: f64,
+    err_px_max: f64,
 }
 
 /// Replays one camera path (`frames[f]` = the patches of frame f, same quads in the same order every frame) through `mode` and
@@ -2733,6 +2737,13 @@ struct SageFrameMetrics {
 /// visible patch count)` (A: all patches). Not wired.
 #[allow(dead_code)]
 fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig) -> Vec<SageFrameMetrics> {
+    run_sage_path_px(mode, frames, tabs, cfg, None)
+}
+
+/// `run_sage_path` with the projected patch edge length in px per frame and patch (`bench::bench_frames_px`), which fills
+/// `err_px_mean` / `err_px_max`; `None` leaves them 0.
+#[allow(dead_code)]
+fn run_sage_path_px(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig, px: Option<&[Vec<f32>]>) -> Vec<SageFrameMetrics> {
     let mut prev: Vec<u32> = Vec::new();
     let mut prev_vis: Vec<bool> = Vec::new();
     let mut hold = VisibleHold::default();
@@ -2780,8 +2791,15 @@ fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], c
         } else {
             (0.0, 1.0)
         };
+        let (err_px_mean, err_px_max) = match px.and_then(|p| p.get(f)) {
+            Some(sz) if !vis.is_empty() => {
+                let e: Vec<f64> = vis.iter().map(|&i| at(i, full[i]) * sz.get(i).copied().unwrap_or(0.0) as f64).collect();
+                (e.iter().sum::<f64>() / e.len() as f64, e.iter().cloned().fold(0.0, f64::max))
+            }
+            _ => (0.0, 0.0),
+        };
         let pop_vis = if prev.len() == full.len() && prev_vis.len() == full.len() { vis.iter().filter(|&&i| prev_vis[i]).map(|&i| (full[i] as i64 - prev[i] as i64).unsigned_abs() as f32).sum() } else { 0.0 };
-        out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None, pop_vis });
+        out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None, pop_vis, err_px_mean, err_px_max });
         prev_vis = all.iter().map(|p| p.importance > 0.0).collect();
         prev = full;
     }

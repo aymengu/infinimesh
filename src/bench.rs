@@ -195,7 +195,7 @@ pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) ->
     }
     let (centre, half_diag) = ((lo + hi) * 0.5, ((hi - lo) * 0.5).length().max(1e-6));
     let path = bench_camera_path(frames, half_diag * 2.5, centre);
-    let patch_frames = bench_frames(mesh, &path, BENCH_VIEWPORT);
+    let (patch_frames, px) = bench_frames_px(mesh, &path, BENCH_VIEWPORT);
     let tabs: Vec<Vec<f32>> = mesh
         .quads
         .iter()
@@ -210,13 +210,13 @@ pub fn run_bench_budget(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64) ->
     let cfg = SageRunConfig { budget: mesh.quads.len() as f64 * quads_per_cage_quad, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
     let mut all: Vec<SageFrameMetrics> = Vec::new();
     for mode in SageMode::ALL {
-        all.extend(run_sage_path(mode, &patch_frames, &tabs, &cfg));
+        all.extend(crate::run_sage_path_px(mode, &patch_frames, &tabs, &cfg, Some(&px)));
     }
     bench_report_csv(&all)
 }
 
 /// Column header of `bench_report_csv`.
-pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms,pop_vis";
+pub const REPORT_HEADER: &str = "mode,frame,quads,weighted_error,pop,cache_hit,cpu_ms,gpu_ms,pop_vis,err_px_mean,err_px_max";
 
 fn cell(v: f64, prec: usize) -> String {
     if v.is_finite() { format!("{v:.prec$}") } else { String::new() }
@@ -246,7 +246,7 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
     out.push('\n');
     for r in m {
         out += &format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             r.mode.key(),
             r.frame,
             cell(r.quads, 0),
@@ -255,7 +255,9 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
             cell(r.cache_hit as f64, 4),
             cell(r.cpu_ms, 4),
             r.gpu_ms.map(|g| cell(g, 4)).unwrap_or_default(),
-            cell(r.pop_vis as f64, 6)
+            cell(r.pop_vis as f64, 6),
+            cell(r.err_px_mean, 6),
+            cell(r.err_px_max, 6)
         );
     }
     for mode in SageMode::ALL {
@@ -263,7 +265,7 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
         if rows.is_empty() {
             continue;
         }
-        let cols: [(Vec<f64>, usize); 7] = [
+        let cols: [(Vec<f64>, usize); 9] = [
             (rows.iter().map(|r| r.quads).collect(), 0),
             (rows.iter().map(|r| r.weighted_error).collect(), 6),
             (rows.iter().map(|r| r.pop as f64).collect(), 6),
@@ -271,6 +273,8 @@ pub fn bench_report_csv(m: &[SageFrameMetrics]) -> String {
             (rows.iter().map(|r| r.cpu_ms).collect(), 4),
             (rows.iter().filter_map(|r| r.gpu_ms).collect(), 4),
             (rows.iter().map(|r| r.pop_vis as f64).collect(), 6),
+            (rows.iter().map(|r| r.err_px_mean).collect(), 6),
+            (rows.iter().map(|r| r.err_px_max).collect(), 6),
         ];
         for (name, f) in [("mean", mean as fn(&[f64]) -> Option<f64>), ("p95", |v: &[f64]| percentile(v, 0.95))] {
             out += &format!("{},{}", mode.key(), name);
@@ -319,17 +323,17 @@ mod tests {
     #[test]
     fn bench_report_csv_exact() {
         assert_eq!(bench_report_csv(&[]), format!("{REPORT_HEADER}\n"));
-        let mk = |frame, quads, we, pop, ch, cpu, gpu| SageFrameMetrics { mode: SageMode::Original, frame, quads, weighted_error: we, pop, cache_hit: ch, cpu_ms: cpu, gpu_ms: gpu, pop_vis: pop * 2.0 };
+        let mk = |frame, quads, we, pop, ch, cpu, gpu| SageFrameMetrics { mode: SageMode::Original, frame, quads, weighted_error: we, pop, cache_hit: ch, cpu_ms: cpu, gpu_ms: gpu, pop_vis: pop * 2.0, err_px_mean: we * 10.0, err_px_max: we * 20.0 };
         let m = [mk(0, 100.0, 1.5, 0.0, 1.0, 2.0, None), mk(1, 200.0, 0.5, 0.25, 0.5, 4.0, Some(1.0))];
         let want = format!(
-            "{REPORT_HEADER}\nA,0,100,1.500000,0.000000,1.0000,2.0000,,0.000000\nA,1,200,0.500000,0.250000,0.5000,4.0000,1.0000,0.500000\nA,mean,150,1.000000,0.125000,0.7500,3.0000,1.0000,0.250000\nA,p95,200,1.500000,0.250000,1.0000,4.0000,1.0000,0.500000\n"
+            "{REPORT_HEADER}\nA,0,100,1.500000,0.000000,1.0000,2.0000,,0.000000,15.000000,30.000000\nA,1,200,0.500000,0.250000,0.5000,4.0000,1.0000,0.500000,5.000000,10.000000\nA,mean,150,1.000000,0.125000,0.7500,3.0000,1.0000,0.250000,10.000000,20.000000\nA,p95,200,1.500000,0.250000,1.0000,4.0000,1.0000,0.500000,15.000000,30.000000\n"
         );
         assert_eq!(bench_report_csv(&m), want);
         // non-finite is empty, no gpu measurement gives empty gpu summary
         let bad = [mk(0, 1.0, f64::NAN, 0.0, 1.0, 1.0, None)];
         let csv = bench_report_csv(&bad);
-        assert!(csv.contains("A,0,1,,0.000000,1.0000,1.0000,,0.000000\n"), "{csv}");
-        assert!(csv.contains("A,mean,1,,0.000000,1.0000,1.0000,,0.000000\n"), "{csv}");
+        assert!(csv.contains("A,0,1,,0.000000,1.0000,1.0000,,0.000000,,\n"), "{csv}");
+        assert!(csv.contains("A,mean,1,,0.000000,1.0000,1.0000,,0.000000,,\n"), "{csv}");
     }
 
     fn quad_mesh(z: f32, nz: f32) -> Mesh {
@@ -470,5 +474,21 @@ mod tests {
         assert!(px.iter().flatten().any(|&s| s > 0.0), "a quad in front of the camera must be visible in some frame");
         assert_eq!(bench_frames_px(&m, &path, BENCH_VIEWPORT).1, px);
         assert_eq!(bench_frames(&m, &path, BENCH_VIEWPORT).len(), 4);
+    }
+
+    #[test]
+    fn err_px_scales_with_size_and_excludes_hidden() {
+        let info = crate::PatchSelfInfo { geom_err: 1.0, disp_max: 0.0, curvature: 0.1, uncertainty: 0, tile_state: 0, age_frames: 0 };
+        let p = |imp: f32| SagePatch { info, importance: imp, distance: 1.0 };
+        let frames = vec![vec![p(1.0), p(1.0), p(0.0)]];
+        let tabs = vec![vec![0.5f32; 6]; 3];
+        let px = vec![vec![10.0f32, 30.0, 1000.0]];
+        let cfg = SageRunConfig { budget: 3.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
+        let r = crate::run_sage_path_px(SageMode::ImprovedLod, &frames, &tabs, &cfg, Some(&px));
+        assert!((r[0].err_px_mean - 10.0).abs() < 1e-9, "{r:?}");
+        assert!((r[0].err_px_max - 15.0).abs() < 1e-9);
+        assert!(r[0].err_px_max >= r[0].err_px_mean);
+        let none = crate::run_sage_path_px(SageMode::ImprovedLod, &frames, &tabs, &cfg, None);
+        assert_eq!((none[0].err_px_mean, none[0].err_px_max), (0.0, 0.0));
     }
 }

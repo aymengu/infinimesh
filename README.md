@@ -21,7 +21,7 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
 - **Benchmark path (in progress):** `src/bench.rs` provides a deterministic closed camera orbit so all modes see identical conditions.
   `bench_report_csv` writes the per-frame metrics plus per-mode mean and p95 rows with a fixed column order (`gpu_ms` empty when unmeasured).
   Key M cycles the selected SAGE mode A..F (HUD row `SAGE A: original (M)`); this is a label only for now, the renderer still runs the original path.
-  `bench_frames_px` additionally returns each patch's projected edge length in px per frame (input of the upcoming screen-space error columns).
+  `bench_frames_px` additionally returns each patch's projected edge length in px per frame and the CSV has the columns `err_px_mean` / `err_px_max` = measured level error (patch-relative) x projected patch edge length, over visible patches (screen-space error in px, `run_sage_path_px`).
   `bench_frames` turns a mesh plus the path into per-frame `SagePatch` lists (projected area, view angle, curvature and motion give the importance; back-facing and off-screen quads get 0).
   **Run it:** `infinimesh --bench model.obj [out.csv] [--budget N]` (N = quads per cage quad, default 16; use a value off a level boundary such as 12 or 24, see audit below) (no window or GPU needed) replays all six modes on the same 60-frame orbit, same viewport, same budget
   (16 quads per cage quad) and prints or writes the CSV. The cage is refined to >= 1500 quads for speed. Error tables are measured against the engine's own
