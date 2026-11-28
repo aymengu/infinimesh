@@ -2009,6 +2009,39 @@ fn visual_importance(screen_area_px: f32, silhouette: f32, curvature: f32, motio
     (area * shape * motion * centre).clamp(0.0, 1.0)
 }
 
+/// SAGE memory residency: which tiles stay resident under `memory_budget` bytes, every tile costing `tile_bytes`. Tiles with
+/// `tile_state == 0` (no tile) are never resident; dirty tiles (state 2, unsaved edits) are always kept, even when they alone
+/// exceed the budget (the caller sees that through the returned flags); the remaining budget goes to the other tiles in order of
+/// `importance * disp_max`, ties by lower index. Output length = min(infos, importance). Not wired.
+#[allow(dead_code)]
+fn plan_residency(infos: &[PatchSelfInfo], importance: &[f32], tile_bytes: u64, memory_budget: u64) -> Vec<bool> {
+    let n = infos.len().min(importance.len());
+    let mut keep = vec![false; n];
+    let mut used = 0u64;
+    for i in 0..n {
+        if infos[i].tile_state == 2 {
+            keep[i] = true;
+            used = used.saturating_add(tile_bytes);
+        }
+    }
+    let mut cand: Vec<(usize, f32)> = (0..n)
+        .filter(|&i| infos[i].tile_state != 0 && infos[i].tile_state != 2)
+        .map(|i| {
+            let v = importance[i] * infos[i].disp_max;
+            (i, if v.is_finite() { v } else { 0.0 })
+        })
+        .collect();
+    cand.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    for (i, _) in cand {
+        if used.saturating_add(tile_bytes) > memory_budget {
+            break;
+        }
+        keep[i] = true;
+        used += tile_bytes;
+    }
+    keep
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7760,5 +7793,47 @@ mod visual_importance_tests {
         assert_eq!(vi(f32::NAN, 0.5, 1.0, 0.0, 0.0), 0.0);
         assert_eq!(vi(100.0, 0.5, f32::INFINITY, 0.0, 0.0), 0.0);
         assert_eq!(vi(-5.0, 0.5, 1.0, -3.0, 9.0), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod residency_tests {
+    use super::*;
+
+    fn inf(state: u8, dmax: f32) -> PatchSelfInfo {
+        PatchSelfInfo { geom_err: 0.0, disp_max: dmax, curvature: 0.0, uncertainty: 0, tile_state: state, age_frames: 0 }
+    }
+
+    #[test]
+    fn budget_is_respected_and_best_value_wins() {
+        let infos = [inf(1, 1.0), inf(1, 5.0), inf(1, 3.0), inf(1, 4.0)];
+        let imp = [1.0; 4];
+        let k = plan_residency(&infos, &imp, 100, 250);
+        assert_eq!(k, vec![false, true, false, true]);
+        assert_eq!(k.iter().filter(|&&b| b).count() as u64 * 100 <= 250, true);
+    }
+
+    #[test]
+    fn importance_scales_the_value() {
+        let infos = [inf(1, 5.0), inf(1, 1.0)];
+        assert_eq!(plan_residency(&infos, &[0.1, 1.0], 10, 10), vec![false, true]);
+    }
+
+    #[test]
+    fn dirty_tiles_are_always_kept_even_over_budget() {
+        let infos = [inf(2, 0.0), inf(2, 0.0), inf(1, 9.0)];
+        let k = plan_residency(&infos, &[0.0, 0.0, 1.0], 100, 150);
+        assert_eq!(k, vec![true, true, false]);
+    }
+
+    #[test]
+    fn no_tile_is_never_resident_and_lengths_are_min() {
+        let infos = [inf(0, 9.0), inf(3, 1.0), inf(1, 1.0)];
+        let k = plan_residency(&infos, &[1.0, 1.0], 1, 100);
+        assert_eq!(k, vec![false, true]);
+        // Equal value: the lower index wins the single slot.
+        assert_eq!(plan_residency(&infos, &[1.0, 1.0, 1.0], 1, 1), vec![false, true, false]);
+        // A NaN importance counts as value 0, so the finite one wins.
+        assert_eq!(plan_residency(&infos, &[1.0, f32::NAN, 1.0], 1, 1), vec![false, false, true]);
     }
 }
