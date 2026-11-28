@@ -52,3 +52,29 @@ fn cull_reset_clears_all_stat_counters() {
         assert!(src.contains(k), "missing counter {k}");
     }
 }
+
+#[test]
+fn cull_has_node_queue_entry_points() {
+    let src = include_str!("../src/cull.wgsl");
+    for e in ["fn cull(", "fn reset(", "fn qreset(", "fn seed(", "fn next_round(", "fn expand(", "fn drain("] {
+        assert!(src.contains(e), "cull.wgsl lost entry point `{e}`");
+    }
+    assert!(src.contains("if (!patch_visible(pid))"), "cull and seed must share patch_visible");
+    assert_eq!(src.matches("if (!patch_visible(pid))").count(), 2, "cull and seed must share patch_visible");
+}
+
+#[test]
+fn queue_emit_uses_the_same_list_packing_as_the_dfs() {
+    let src = include_str!("../src/cull.wgsl");
+    let pack = "e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u)";
+    assert_eq!(src.matches(pack).count(), 2, "dfs emit and emit_tile must pack identically");
+    let pid = "pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u)";
+    assert_eq!(src.matches(pid).count(), 2);
+}
+
+#[test]
+fn queue_node_word0_packs_pid_above_six_depth_bits() {
+    let src = include_str!("../src/cull.wgsl");
+    assert!(src.contains("return d | (pid << 6u);"));
+    assert!(src.contains("let pid = w.x >> 6u;") && src.contains("let d = w.x & 63u;"));
+}
