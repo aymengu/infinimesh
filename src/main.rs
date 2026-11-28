@@ -10493,3 +10493,56 @@ mod floor_predictor_tests {
         }
     }
 }
+
+/// Consecutive tile levels drawn the same way (indexed with a shared index-buffer kind, or procedural).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrawGroup {
+    first: usize,
+    last: usize, // inclusive
+    indexed: bool,
+}
+
+/// Groups levels 0..nl into runs: levels <= idx_max are indexed, the rest procedural. Pure, no GPU use.
+#[allow(dead_code)]
+fn plan_level_draws(nl: usize, idx_max: usize) -> Vec<DrawGroup> {
+    let mut out: Vec<DrawGroup> = Vec::new();
+    for l in 0..nl {
+        let indexed = l <= idx_max;
+        match out.last_mut() {
+            Some(g) if g.indexed == indexed => g.last = l,
+            _ => out.push(DrawGroup { first: l, last: l, indexed }),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod plan_level_draws_tests {
+    use super::*;
+
+    #[test]
+    fn plan_level_draws_groups() {
+        assert!(plan_level_draws(0, 9).is_empty());
+        // current engine constants: every level is indexed, one group
+        assert_eq!(plan_level_draws(NL, IDX_MAX), vec![DrawGroup { first: 0, last: NL - 1, indexed: true }]);
+        // hypothetical split: indexed 0..=9, procedural 10..12
+        assert_eq!(
+            plan_level_draws(13, 9),
+            vec![DrawGroup { first: 0, last: 9, indexed: true }, DrawGroup { first: 10, last: 12, indexed: false }]
+        );
+        // only level 0 indexed
+        assert_eq!(plan_level_draws(3, 0), vec![DrawGroup { first: 0, last: 0, indexed: true }, DrawGroup { first: 1, last: 2, indexed: false }]);
+    }
+
+    #[test]
+    fn plan_level_draws_covers_every_level_once() {
+        for nl in 0..16 {
+            for im in 0..16 {
+                let g = plan_level_draws(nl, im);
+                let covered: usize = g.iter().map(|x| x.last - x.first + 1).sum();
+                assert_eq!(covered, nl);
+            }
+        }
+    }
+}
