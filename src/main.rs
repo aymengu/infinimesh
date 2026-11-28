@@ -1694,6 +1694,25 @@ fn mix_bytes(mix: &[(u32, u32)]) -> u64 {
     mix.iter().map(|&(r, n)| tile_bytes_for_res(r) * n as u64).sum()
 }
 
+/// CPU reference for promoting a displacement tile to double resolution. `src` holds (r+1)^2 vertex samples of an r x r cell grid
+/// (row-major, like a tile); the result has (2r+1)^2 samples. Even grid points are exact copies, so every border texel (and thus
+/// every shared edge with a neighbouring tile) is unchanged; odd points are bilinear averages, which reproduces bilinear data exactly.
+#[allow(dead_code)]
+fn resample_double(src: &[f32], r: usize) -> Vec<f32> {
+    let n = r + 1;
+    assert_eq!(src.len(), n * n, "tile must hold (r+1)^2 samples");
+    let m = 2 * r + 1;
+    let mut out = vec![0.0f32; m * m];
+    for j in 0..m {
+        for i in 0..m {
+            let (i0, j0) = (i / 2, j / 2);
+            let (i1, j1) = ((i + 1) / 2, (j + 1) / 2);
+            out[j * m + i] = 0.25 * (src[j0 * n + i0] + src[j0 * n + i1] + src[j1 * n + i0] + src[j1 * n + i1]);
+        }
+    }
+    out
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -5952,6 +5971,35 @@ mod queue_wiring_tests {
         assert_eq!(mix_bytes(&[]), 0);
         assert_eq!(mix_bytes(&[(256, 2), (128, 4)]), 2 * tile_bytes(256) + 4 * tile_bytes(128));
         assert!(mix_bytes(&[(256, 1)]) <= b);
+    }
+
+    #[test]
+    fn resample_double_keeps_constants_borders_and_ramps() {
+        let r = 4usize;
+        let n = r + 1;
+        let m = 2 * r + 1;
+        let c = resample_double(&vec![0.5; n * n], r);
+        assert!(c.len() == m * m && c.iter().all(|&v| v == 0.5));
+        let f = |x: f32, y: f32| 0.25 + 2.0 * x - 3.0 * y + 1.5 * x * y;
+        let mut src = vec![0.0; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                src[j * n + i] = f(i as f32, j as f32);
+            }
+        }
+        let o = resample_double(&src, r);
+        for j in 0..m {
+            for i in 0..m {
+                let want = f(i as f32 * 0.5, j as f32 * 0.5);
+                assert!((o[j * m + i] - want).abs() < 1e-4, "({i},{j})");
+            }
+        }
+        for k in 0..n {
+            assert_eq!(o[(2 * k) * m], src[k * n], "left border");
+            assert_eq!(o[(2 * k) * m + 2 * r], src[k * n + r], "right border");
+            assert_eq!(o[2 * k], src[k], "top border");
+            assert_eq!(o[2 * r * m + 2 * k], src[r * n + k], "bottom border");
+        }
     }
 
     #[test]
