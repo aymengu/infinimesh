@@ -10744,9 +10744,35 @@ mod quad_edge_table_tests {
 /// depend on HashMap iteration order. Edges with exactly 2 incident quad sides are interior; all others use the boundary rule.
 #[allow(dead_code)]
 fn refine_once_det(m: &Mesh) -> Mesh {
+    let nth = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).max(1);
+    refine_once_with(m, nth, 4096)
+}
+
+/// `n` results of `f(0..n)` in index order, computed on up to `nth` scoped threads (serial when `nth <= 1` or `n < min_par`).
+/// Results are concatenated in chunk order, so the output never depends on the thread count.
+#[allow(dead_code)]
+fn par_collect<T: Send, F: Fn(usize) -> T + Sync>(n: usize, nth: usize, min_par: usize, f: F) -> Vec<T> {
+    if nth <= 1 || n < min_par.max(2) {
+        return (0..n).map(&f).collect();
+    }
+    let chunk = (n + nth - 1) / nth;
+    let f = &f;
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..n).step_by(chunk).map(|lo| sc.spawn(move || (lo..(lo + chunk).min(n)).map(f).collect::<Vec<T>>())).collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// `refine_once_det` with explicit thread count and parallel threshold. The per-quad / per-vertex maps run in parallel;
+/// all scatter-adds stay serial in quad order, so the result is byte-identical for every `nth`.
+#[allow(dead_code)]
+fn refine_once_with(m: &Mesh, nth: usize, min_par: usize) -> Mesh {
     let (nv, nq) = (m.pos.len(), m.quads.len());
     let (edges, side, count) = quad_edge_table(&m.quads);
-    let fpts: Vec<Vec3> = m.quads.iter().map(|q| (m.pos[q[0] as usize] + m.pos[q[1] as usize] + m.pos[q[2] as usize] + m.pos[q[3] as usize]) * 0.25).collect();
+    let fpts: Vec<Vec3> = par_collect(nq, nth, min_par, |fi| {
+        let q = &m.quads[fi];
+        (m.pos[q[0] as usize] + m.pos[q[1] as usize] + m.pos[q[2] as usize] + m.pos[q[3] as usize]) * 0.25
+    });
     let mut efaces = vec![[0usize; 2]; edges.len()];
     let mut efill = vec![0u8; edges.len()];
     let mut fsum = vec![Vec3::ZERO; nv];
@@ -10784,34 +10810,37 @@ fn refine_once_det(m: &Mesh) -> Mesh {
             epos.push(mid);
         }
     }
-    let mut np: Vec<Vec3> = Vec::with_capacity(nv + nq + epos.len());
-    for v in 0..nv {
+    let mut np: Vec<Vec3> = par_collect(nv, nth, min_par, |v| {
         let p = m.pos[v];
         let n = cnt[v] as f32;
-        np.push(if bcnt[v] > 0 {
+        if bcnt[v] > 0 {
             if bcnt[v] == 2 { p * 0.75 + bsum[v] * 0.125 } else { p }
         } else if n > 0.0 {
             (fsum[v] / n + rsum[v] / n * 2.0 + p * (n - 3.0)) / n
         } else {
             p
-        });
-    }
+        }
+    });
+    np.reserve(nq + epos.len());
     np.extend_from_slice(&fpts);
     np.extend_from_slice(&epos);
-    let mut quads: Vec<[u32; 4]> = Vec::with_capacity(nq * 4);
-    for (fi, q) in m.quads.iter().enumerate() {
+    let quads: Vec<[u32; 4]> = par_collect(nq, nth, min_par, |fi| {
+        let q = &m.quads[fi];
         let f = (nv + fi) as u32;
         let e = |k: usize| (nv + nq) as u32 + side[fi][k];
-        quads.push([q[0], e(0), f, e(3)]);
-        quads.push([q[1], e(1), f, e(0)]);
-        quads.push([q[2], e(2), f, e(1)]);
-        quads.push([q[3], e(3), f, e(2)]);
-    }
+        [[q[0], e(0), f, e(3)], [q[1], e(1), f, e(0)], [q[2], e(2), f, e(1)], [q[3], e(3), f, e(2)]]
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     let mut nn = vec![Vec3::ZERO; np.len()];
-    for q in &quads {
-        let fnrm = (np[q[2] as usize] - np[q[0] as usize]).cross(np[q[3] as usize] - np[q[1] as usize]);
+    let fnrms: Vec<Vec3> = par_collect(quads.len(), nth, min_par, |i| {
+        let q = &quads[i];
+        (np[q[2] as usize] - np[q[0] as usize]).cross(np[q[3] as usize] - np[q[1] as usize])
+    });
+    for (q, fnrm) in quads.iter().zip(&fnrms) {
         for &i in q {
-            nn[i as usize] += fnrm;
+            nn[i as usize] += *fnrm;
         }
     }
     for n in nn.iter_mut() {
@@ -10877,5 +10906,36 @@ mod refine_once_det_tests {
         assert_eq!(a.quads, b.quads);
         assert!(a.pos.iter().zip(&b.pos).all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits)));
         assert!(a.nrm.iter().zip(&b.nrm).all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits)));
+    }
+}
+
+#[cfg(test)]
+mod refine_once_par_tests {
+    use super::*;
+
+    #[test]
+    fn refine_once_par_identical_for_every_thread_count() {
+        let pos: Vec<Vec3> = (0..8).map(|i| Vec3::new(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 }) + Vec3::new((i as f32).sin(), (i as f32 * 1.3).cos(), 0.2) * 0.1).collect();
+        let nrm = pos.iter().map(|p| p.normalize()).collect();
+        let mut m = Mesh { pos, nrm, quads: vec![[0, 1, 3, 2], [4, 6, 7, 5], [0, 2, 6, 4], [1, 5, 7, 3], [0, 4, 5, 1], [2, 3, 7, 6]] };
+        for _ in 0..3 {
+            let base = refine_once_with(&m, 1, 0);
+            for nth in [2usize, 3, 8] {
+                let t = refine_once_with(&m, nth, 0);
+                assert_eq!(t.quads, base.quads, "quads differ at {nth} threads");
+                assert!(t.pos.iter().zip(&base.pos).all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)), "pos differ at {nth} threads");
+                assert!(t.nrm.iter().zip(&base.nrm).all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits)), "nrm differ at {nth} threads");
+            }
+            m = base;
+        }
+    }
+
+    #[test]
+    fn par_collect_keeps_order() {
+        for n in [0usize, 1, 2, 7, 100] {
+            for nth in [1usize, 2, 5, 16] {
+                assert_eq!(par_collect(n, nth, 0, |i| i * 3), (0..n).map(|i| i * 3).collect::<Vec<_>>());
+            }
+        }
     }
 }
