@@ -3844,6 +3844,8 @@ struct State {
     config: wgpu::SurfaceConfiguration,
     present_modes: Vec<wgpu::PresentMode>,
     wire_supported: bool,
+    #[allow(dead_code)]
+    multi_draw: bool, // device was created with MULTI_DRAW_INDIRECT (not used by the render loop yet)
     depth_view: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     hiz: Hiz,
@@ -3994,10 +3996,9 @@ impl State {
         let info = adapter.get_info();
         let gpu_name = format!("{} · {:?}", info.name, info.backend);
         let wire_supported = adapter.features().contains(wgpu::Features::POLYGON_MODE_LINE);
-        let mut features = wgpu::Features::empty();
-        if wire_supported {
-            features |= wgpu::Features::POLYGON_MODE_LINE;
-        }
+        let features = pick_features(adapter.features());
+        let multi_draw = features.contains(wgpu::Features::MULTI_DRAW_INDIRECT);
+        let gpu_name = if multi_draw { format!("{gpu_name} · MDI") } else { gpu_name };
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -4436,6 +4437,7 @@ impl State {
             config,
             present_modes,
             wire_supported,
+            multi_draw,
             depth_view,
             depth_tex,
             hiz,
@@ -10544,5 +10546,25 @@ mod plan_level_draws_tests {
                 assert_eq!(covered, nl);
             }
         }
+    }
+}
+
+/// Optional device features the engine asks for: only those the adapter really has.
+fn pick_features(avail: wgpu::Features) -> wgpu::Features {
+    avail & (wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::MULTI_DRAW_INDIRECT)
+}
+
+#[cfg(test)]
+mod pick_features_tests {
+    use super::*;
+
+    #[test]
+    fn pick_features_only_available_ones() {
+        assert_eq!(pick_features(wgpu::Features::empty()), wgpu::Features::empty());
+        let all = wgpu::Features::POLYGON_MODE_LINE | wgpu::Features::MULTI_DRAW_INDIRECT | wgpu::Features::TIMESTAMP_QUERY;
+        let p = pick_features(all);
+        assert!(p.contains(wgpu::Features::POLYGON_MODE_LINE) && p.contains(wgpu::Features::MULTI_DRAW_INDIRECT));
+        assert!(!p.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert_eq!(pick_features(wgpu::Features::MULTI_DRAW_INDIRECT), wgpu::Features::MULTI_DRAW_INDIRECT);
     }
 }
