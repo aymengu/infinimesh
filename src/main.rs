@@ -5396,3 +5396,117 @@ mod node_queue_tests {
         }
     }
 }
+
+/// CPU model of the cull quadtree traversal: the per-thread DFS with a bounded stack (today's cull.wgsl) against the
+/// level-by-level node queue (docs/DECISIONS.md). `want_split` stands in for the `edge_n`/`lod` decision.
+#[cfg(test)]
+mod cull_model_tests {
+    use super::*;
+
+    type Tile = (u32, u32, u64, u64); // (pid, depth, tx, ty)
+
+    fn kids(n: &CullNode) -> [CullNode; 4] {
+        let c = node_children_packed(pack_node(n));
+        [unpack_node(c[0]), unpack_node(c[1]), unpack_node(c[2]), unpack_node(c[3])]
+    }
+
+    fn tile(pid: u32, n: &CullNode) -> Tile {
+        (pid, n.d, n.tx, n.ty)
+    }
+
+    /// DFS exactly like the shader loop: split only if 4 children fit on the stack, otherwise emit the node.
+    fn dfs(pids: &[u32], split: &dyn Fn(u32, &CullNode) -> bool, stack_cap: usize) -> Vec<Tile> {
+        let mut out = Vec::new();
+        for &pid in pids {
+            let mut stack = vec![CullNode { d: 0, tx: 0, ty: 0 }];
+            while let Some(n) = stack.pop() {
+                if split(pid, &n) && stack.len() + 4 <= stack_cap {
+                    stack.extend(kids(&n));
+                } else {
+                    out.push(tile(pid, &n));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Round-based expansion: one round per depth, nodes that do not fit in the next buffer are emitted, leftovers after the last round too.
+    fn queue(pids: &[u32], split: &dyn Fn(u32, &CullNode) -> bool, cap: usize, rounds: u32) -> Vec<Tile> {
+        let mut out = Vec::new();
+        let mut cur: Vec<(u32, CullNode)> = pids.iter().map(|&p| (p, CullNode { d: 0, tx: 0, ty: 0 })).collect();
+        for _ in 0..rounds {
+            let mut next = Vec::new();
+            for (pid, n) in cur {
+                if split(pid, &n) && next.len() + 4 <= cap {
+                    next.extend(kids(&n).map(|k| (pid, k)));
+                } else {
+                    out.push(tile(pid, &n));
+                }
+            }
+            cur = next;
+        }
+        out.extend(cur.iter().map(|(p, n)| tile(*p, n)));
+        out.sort();
+        out
+    }
+
+    /// Area of all tiles in units of the deepest tile; equals 4^maxd per root when the tiles partition the patch.
+    fn covered(tiles: &[Tile], pids: usize, maxd: u32) -> u128 {
+        assert!(!tiles.is_empty() && pids > 0);
+        tiles.iter().map(|t| 4u128.pow(maxd - t.1)).sum::<u128>() / pids as u128
+    }
+
+    fn hash_split(pid: u32, n: &CullNode) -> bool {
+        let h = (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ n.tx.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ n.ty.wrapping_mul(0x1656_67B1_9E37_79F9) ^ n.d as u64;
+        n.d < 8 && (n.d < 2 || (h >> 7) % 3 != 0)
+    }
+
+    /// LOD-like oracle: refine near a focus point, coarser away from it.
+    fn focus_split(_pid: u32, n: &CullNode) -> bool {
+        let k = (1u64 << n.d) as f64;
+        let (cx, cy) = ((n.tx as f64 + 0.5) / k, (n.ty as f64 + 0.5) / k);
+        let dist = (cx - 0.3).abs().max((cy - 0.7).abs());
+        n.d < 12 && dist < 2.5 / k
+    }
+
+    #[test]
+    fn dfs_equals_queue_tiles() {
+        let pids = [0u32, 7, 123_456];
+        let oracles: [&dyn Fn(u32, &CullNode) -> bool; 2] = [&hash_split, &focus_split];
+        for split in oracles {
+            let a = dfs(&pids, split, 128);
+            let b = queue(&pids, split, usize::MAX, 25);
+            assert_eq!(a, b);
+            assert!(a.len() > pids.len(), "oracle never split");
+        }
+    }
+
+    #[test]
+    fn queue_overflow_keeps_coverage() {
+        let pids = [1u32, 2, 3];
+        let oracles: [&dyn Fn(u32, &CullNode) -> bool; 2] = [&hash_split, &focus_split];
+        for split in oracles {
+            let full = queue(&pids, split, usize::MAX, 25);
+            for cap in [4usize, 8, 16, 100] {
+                let q = queue(&pids, split, cap, 25);
+                assert_eq!(covered(&q, pids.len(), 12), 4u128.pow(12), "cap {cap}");
+                assert!(q.len() <= full.len(), "overflow may only coarsen, cap {cap}");
+            }
+            for rounds in [1u32, 3, 6] {
+                let q = queue(&pids, split, usize::MAX, rounds);
+                assert_eq!(covered(&q, pids.len(), 12), 4u128.pow(12), "rounds {rounds}");
+                assert!(q.iter().all(|t| t.1 <= rounds), "rounds {rounds} bound the depth");
+            }
+            let d = dfs(&pids, split, 4);
+            assert_eq!(covered(&d, pids.len(), 12), 4u128.pow(12), "tiny dfs stack");
+        }
+    }
+
+    #[test]
+    fn real_depth_never_overflows_the_shader_stack() {
+        // Each split nets +3 stack entries; the shader splits at most lmax - TILE_LEVEL times, so 3 * levels + 1 <= 128.
+        let levels = SHADER_MAX_LEVEL - TILE_LEVEL;
+        assert!(3 * levels + 1 <= 128, "stack bound {}", 3 * levels + 1);
+    }
+}
