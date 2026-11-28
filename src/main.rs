@@ -1688,6 +1688,19 @@ fn queue_rounds(lmax: usize) -> u32 {
 
 const QUEUE_ROUNDS_MAX: u32 = (SHADER_MAX_LEVEL - TILE_LEVEL + 1) as u32;
 
+/// Hi-Z mip for a screen rect of `w_px` x `h_px` pixels, as in the Hi-Z block of cull.wgsl (`ceil(log2(max side))`, clamped).
+#[allow(dead_code)]
+fn hiz_mip_for_rect(w_px: f32, h_px: f32, mips: u32) -> u32 {
+    let m = w_px.max(h_px).max(1.0).log2().ceil() as i32;
+    m.clamp(0, mips as i32 - 1).max(0) as u32
+}
+
+/// Hi-Z occlusion test of a bounding sphere (reverse-Z): `near / (dist - r)` is its nearest depth, `hz` the minimum stored depth over its rect.
+#[allow(dead_code)]
+fn hiz_occluded(near: f32, dist: f32, r: f32, hz: f32) -> bool {
+    near / (dist - r) * 1.02 < hz
+}
+
 fn human(n: f64) -> String {
     if !n.is_finite() {
         return ">1e308".to_string();
@@ -5672,5 +5685,46 @@ mod queue_wiring_tests {
             assert!(cull.contains(b), "cull.wgsl lost `{b}`");
         }
         assert!(cull.contains("const Q_DISPATCH: u32 = 2u;"), "copy offset 8 bytes in record_cull_queue");
+    }
+}
+
+#[cfg(test)]
+mod hiz_model_tests {
+    use super::*;
+
+    #[test]
+    fn hiz_mip_monotonic() {
+        let mut last = 0;
+        for w in [0.0f32, 0.5, 1.0, 2.0, 3.0, 8.0, 100.0, 5000.0] {
+            let m = hiz_mip_for_rect(w, 1.0, 8);
+            assert!(m >= last && m < 8, "w {w}");
+            last = m;
+        }
+        assert_eq!(hiz_mip_for_rect(1.0, 1.0, 8), 0);
+        assert_eq!(hiz_mip_for_rect(8.0, 3.0, 8), 3);
+        assert_eq!(hiz_mip_for_rect(1e9, 1e9, 5), 4);
+        assert_eq!(hiz_mip_for_rect(100.0, 100.0, 1), 0);
+    }
+
+    #[test]
+    fn hiz_occluded_cases() {
+        // reverse-Z: larger value = nearer. Occluder stored at 0.5 means anything with nearest depth < 0.5/1.02 is hidden.
+        assert!(hiz_occluded(0.1, 10.0, 1.0, 0.5), "far sphere behind a near occluder");
+        assert!(!hiz_occluded(0.1, 0.5, 0.1, 0.2), "sphere nearer (0.25) than the stored 0.2 is visible");
+        let near = 0.1;
+        let r = 1.0;
+        let dist = 10.0;
+        let dn = near / (dist - r);
+        assert!(!hiz_occluded(near, dist, r, dn), "equal depth is visible");
+        assert!(!hiz_occluded(near, dist, r, dn * 1.01), "inside the 2% slack stays visible");
+        assert!(hiz_occluded(near, dist, r, dn * 1.03), "beyond the slack is occluded");
+    }
+
+    #[test]
+    fn wgsl_hiz_block_keeps_the_modelled_math() {
+        let cull = include_str!("cull.wgsl");
+        for t in ["ceil(log2(max(max(wpx, hpx), 1.0)))", "clamp(mip, 0, i32(u.cfg2.y) - 1)", "let dn = near / (dist - r);", "dn * 1.02 < hz"] {
+            assert!(cull.contains(t), "cull.wgsl lost `{t}`");
+        }
     }
 }
