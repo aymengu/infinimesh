@@ -8467,3 +8467,37 @@ mod self_info_from_patch_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod sage_scale_tests {
+    use super::*;
+
+    fn big(n: usize) -> Vec<SagePatch> {
+        let mut s = 99u64;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        (0..n)
+            .map(|_| SagePatch {
+                info: PatchSelfInfo { geom_err: 0.05 + 4.0 * r() * r(), disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 },
+                importance: r(),
+                distance: 1.0 + 100.0 * r(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sphere_preset_size_stays_in_budget_and_time() {
+        let p = big(240_000);
+        let budget = 1.0e6;
+        let t = std::time::Instant::now();
+        let a = allocate_levels(&p, budget);
+        let b = distance_lod_levels(&p, budget);
+        let s = allocate_levels_stable(&a, &p, budget, 1);
+        let el = t.elapsed().as_secs_f32();
+        assert!(levels_quads(&a) <= budget && levels_quads(&b) <= budget && levels_quads(&s) <= budget);
+        assert!(weighted_error(&p, &a) <= weighted_error(&p, &b));
+        assert!(el < 5.0, "took {el}s");
+    }
+}
