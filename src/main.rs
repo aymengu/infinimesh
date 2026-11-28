@@ -5217,3 +5217,69 @@ mod name_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn block<'a>(src: &'a str, head: &str) -> &'a str {
+        let i = src.find(head).unwrap_or_else(|| panic!("missing {head}"));
+        let rest = &src[i + head.len()..];
+        &rest[..rest.find('}').unwrap()]
+    }
+
+    fn rust_fields(src: &str) -> Vec<(String, usize)> {
+        block(src, "struct Uniforms {")
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().trim_end_matches(',');
+                let (name, ty) = l.split_once(':')?;
+                let ty = ty.trim();
+                let floats = if ty == "[[f32; 4]; 4]" {
+                    16
+                } else if let Some(n) = ty.strip_prefix("[[f32; 4]; ").and_then(|t| t.strip_suffix(']')) {
+                    4 * n.parse::<usize>().unwrap()
+                } else if ty == "[f32; 4]" {
+                    4
+                } else {
+                    panic!("unhandled Rust type {ty}")
+                };
+                Some((name.trim().to_string(), floats))
+            })
+            .collect()
+    }
+
+    fn wgsl_fields(src: &str) -> Vec<(String, usize)> {
+        block(src, "struct U {")
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().trim_end_matches(',');
+                let (name, ty) = l.split_once(':')?;
+                let ty = ty.trim();
+                let floats = if ty == "mat4x4<f32>" {
+                    16
+                } else if ty == "vec4<f32>" {
+                    4
+                } else if let Some(n) = ty.strip_prefix("array<vec4<f32>, ").and_then(|t| t.strip_suffix('>')) {
+                    4 * n.parse::<usize>().unwrap()
+                } else {
+                    panic!("unhandled WGSL type {ty}")
+                };
+                Some((name.trim().to_string(), floats))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uniforms_match_wgsl_struct_u() {
+        let r = rust_fields(include_str!("main.rs"));
+        let w = wgsl_fields(include_str!("common.wgsl"));
+        assert_eq!(r.len(), w.len(), "field count: rust {r:?} wgsl {w:?}");
+        for (a, b) in r.iter().zip(w.iter()) {
+            assert_eq!(a, b, "Uniforms field mismatch");
+        }
+        let total: usize = r.iter().map(|f| f.1).sum();
+        assert_eq!(std::mem::size_of::<Uniforms>(), total * 4);
+        assert_eq!(std::mem::size_of::<Uniforms>() % 16, 0);
+    }
+}
