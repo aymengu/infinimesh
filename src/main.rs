@@ -2084,6 +2084,37 @@ fn plan_uploads(items: &[UploadItem], bytes_budget: u64, age_cap: u16) -> Vec<us
     out
 }
 
+/// Quads a patch costs at subdivision `level`: 4^level.
+#[allow(dead_code)]
+fn level_quads(level: u32) -> f64 {
+    4f64.powi(level.min(30) as i32)
+}
+
+/// SAGE error model: approximation error (px-normalised, `info.geom_err` is the error at level 0) halves per level and stops
+/// improving at `TILE_LEVEL`, because detail below the stored tile resolution is interpolated, not real. Bad values give 0.
+#[allow(dead_code)]
+fn geom_err_at_level(info: &PatchSelfInfo, level: u32) -> f32 {
+    if !(info.geom_err.is_finite() && info.geom_err > 0.0) {
+        return 0.0;
+    }
+    info.geom_err * 0.5f32.powi(level.min(TILE_LEVEL as u32) as i32)
+}
+
+/// Importance-weighted error removed by going from `level` to `level + 1`. 0 at or beyond `TILE_LEVEL`; negative or
+/// non-finite importance counts as 0.
+#[allow(dead_code)]
+fn refine_gain(info: &PatchSelfInfo, level: u32, importance: f32) -> f32 {
+    let w = if importance.is_finite() { importance.max(0.0) } else { 0.0 };
+    w * (geom_err_at_level(info, level) - geom_err_at_level(info, level + 1))
+}
+
+/// Marginal utility of one more level: `refine_gain` per extra quad (4^(level+1) - 4^level). The allocator refines the patch
+/// with the highest value first.
+#[allow(dead_code)]
+fn refine_utility(info: &PatchSelfInfo, level: u32, importance: f32) -> f64 {
+    refine_gain(info, level, importance) as f64 / (level_quads(level + 1) - level_quads(level))
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7917,5 +7948,50 @@ mod upload_plan_tests {
         let items = [it(9.0, 0, 90), it(1.0, 0, 10), it(f32::NAN, 0, 5)];
         assert_eq!(plan_uploads(&items, 20, 1000), vec![1, 2]);
         assert!(plan_uploads(&[], 100, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod refine_utility_tests {
+    use super::*;
+
+    fn inf(err: f32) -> PatchSelfInfo {
+        PatchSelfInfo { geom_err: err, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 0, age_frames: 0 }
+    }
+
+    #[test]
+    fn utility_has_diminishing_returns() {
+        let i = inf(1.0);
+        let mut last = f64::INFINITY;
+        for l in 0..TILE_LEVEL as u32 {
+            let u = refine_utility(&i, l, 1.0);
+            assert!(u > 0.0 && u < last, "level {l}: {u} vs {last}");
+            last = u;
+        }
+    }
+
+    #[test]
+    fn no_gain_at_or_beyond_the_tile_resolution() {
+        let i = inf(1.0);
+        assert_eq!(refine_gain(&i, TILE_LEVEL as u32, 1.0), 0.0);
+        assert_eq!(refine_utility(&i, TILE_LEVEL as u32 + 3, 1.0), 0.0);
+        assert!(refine_gain(&i, TILE_LEVEL as u32 - 1, 1.0) > 0.0);
+    }
+
+    #[test]
+    fn linear_in_importance_and_error() {
+        let (a, b) = (inf(1.0), inf(3.0));
+        assert!((refine_gain(&a, 2, 0.5) * 2.0 - refine_gain(&a, 2, 1.0)).abs() < 1e-9);
+        assert!((refine_gain(&b, 2, 1.0) - 3.0 * refine_gain(&a, 2, 1.0)).abs() < 1e-6);
+        assert_eq!(level_quads(0), 1.0);
+        assert_eq!(level_quads(3), 64.0);
+    }
+
+    #[test]
+    fn bad_values_give_zero() {
+        assert_eq!(refine_gain(&inf(f32::NAN), 1, 1.0), 0.0);
+        assert_eq!(refine_gain(&inf(-1.0), 1, 1.0), 0.0);
+        assert_eq!(refine_gain(&inf(1.0), 1, f32::NAN), 0.0);
+        assert_eq!(refine_gain(&inf(1.0), 1, -2.0), 0.0);
     }
 }
