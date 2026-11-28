@@ -18,6 +18,9 @@ struct PB {
 @group(0) @binding(11) var<storage, read_write> qctl: array<atomic<u32>>;
 // Patch ids the Hi-Z test rejected (phase 2 re-tests them); length is the capacity, count lives in qctl[Q_REJ].
 @group(0) @binding(12) var<storage, read_write> hz_rej: array<u32>;
+// Phase 2 output (same layout as `lists` / `args`): tiles of patches that the rebuilt Hi-Z lets through.
+@group(0) @binding(13) var<storage, read_write> lists2: array<vec4<u32>>;
+@group(0) @binding(14) var<storage, read_write> args2: array<atomic<u32>>;
 
 const NL: u32 = 10u;
 const STAT: u32 = 50u;
@@ -66,6 +69,49 @@ fn patch_r(pid: u32) -> f32 {
   return r;
 }
 
+// Hi-Z test only (patch centre `c`, radius `r` from patch_r): true when last Hi-Z says the patch is hidden.
+// Used by patch_visible (phase 1) and recull (phase 2, against the rebuilt Hi-Z with prev_vp = this frame's view_proj).
+fn hiz_rejects(c: vec3<f32>, r: f32) -> bool {
+  if (u.cfg1.w > 0.5) {
+    let pc4 = u.prev_vp * vec4<f32>(c, 1.0);
+    let dist = pc4.w;
+    let near = u.cam.w;
+    if (dist - r > near * 2.0) {
+      let ndc = pc4.xy / dist;
+      let rx = r * u.proj.z / dist;
+      let ry = r * u.proj.w / dist;
+      let sx = u.vpr.x + (ndc.x * 0.5 + 0.5) * u.vpr.z;
+      let sy = u.vpr.y + (0.5 - ndc.y * 0.5) * u.vpr.w;
+      let minx = clamp(sx - rx * u.vpr.z * 0.5, u.vpr.x, u.vpr.x + u.vpr.z);
+      let maxx = clamp(sx + rx * u.vpr.z * 0.5, u.vpr.x, u.vpr.x + u.vpr.z);
+      let miny = clamp(sy - ry * u.vpr.w * 0.5, u.vpr.y, u.vpr.y + u.vpr.w);
+      let maxy = clamp(sy + ry * u.vpr.w * 0.5, u.vpr.y, u.vpr.y + u.vpr.w);
+      let wpx = (maxx - minx) * u.screen.z;
+      let hpx = (maxy - miny) * u.screen.w;
+      var mip = i32(ceil(log2(max(max(wpx, hpx), 1.0))));
+      mip = clamp(mip, 0, i32(u.cfg2.y) - 1);
+      let dim = vec2<f32>(textureDimensions(hiz, mip));
+      let x0 = i32(min(minx * dim.x, dim.x - 1.0));
+      let x1 = i32(min(maxx * dim.x, dim.x - 1.0));
+      let y0 = i32(min(miny * dim.y, dim.y - 1.0));
+      let y1 = i32(min(maxy * dim.y, dim.y - 1.0));
+      var hz = textureLoad(hiz, vec2<i32>(x0, y0), mip).r;
+      if (x1 != x0 || y1 != y0) {
+        let d1 = textureLoad(hiz, vec2<i32>(x1, y0), mip).r;
+        let d2 = textureLoad(hiz, vec2<i32>(x0, y1), mip).r;
+        let d3 = textureLoad(hiz, vec2<i32>(x1, y1), mip).r;
+        hz = min(min(hz, d1), min(d2, d3));
+      }
+      let dn = near / (dist - r);
+      if (dn * 1.02 < hz) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 // Coarse sphere, patch sphere, normal cone and Hi-Z tests of one patch (shared by `cull` and `seed`).
 fn patch_visible(pid: u32) -> bool {
   let cb = cbs[pid / 64u];
@@ -101,50 +147,22 @@ fn patch_visible(pid: u32) -> bool {
   }
   atomicAdd(&args[STAT + 1u], 1u);
 
-  if (u.cfg1.w > 0.5) {
-    let pc4 = u.prev_vp * vec4<f32>(c, 1.0);
-    let dist = pc4.w;
-    let near = u.cam.w;
-    if (dist - r > near * 2.0) {
-      let ndc = pc4.xy / dist;
-      let rx = r * u.proj.z / dist;
-      let ry = r * u.proj.w / dist;
-      let sx = u.vpr.x + (ndc.x * 0.5 + 0.5) * u.vpr.z;
-      let sy = u.vpr.y + (0.5 - ndc.y * 0.5) * u.vpr.w;
-      let minx = clamp(sx - rx * u.vpr.z * 0.5, u.vpr.x, u.vpr.x + u.vpr.z);
-      let maxx = clamp(sx + rx * u.vpr.z * 0.5, u.vpr.x, u.vpr.x + u.vpr.z);
-      let miny = clamp(sy - ry * u.vpr.w * 0.5, u.vpr.y, u.vpr.y + u.vpr.w);
-      let maxy = clamp(sy + ry * u.vpr.w * 0.5, u.vpr.y, u.vpr.y + u.vpr.w);
-      let wpx = (maxx - minx) * u.screen.z;
-      let hpx = (maxy - miny) * u.screen.w;
-      var mip = i32(ceil(log2(max(max(wpx, hpx), 1.0))));
-      mip = clamp(mip, 0, i32(u.cfg2.y) - 1);
-      let dim = vec2<f32>(textureDimensions(hiz, mip));
-      let x0 = i32(min(minx * dim.x, dim.x - 1.0));
-      let x1 = i32(min(maxx * dim.x, dim.x - 1.0));
-      let y0 = i32(min(miny * dim.y, dim.y - 1.0));
-      let y1 = i32(min(maxy * dim.y, dim.y - 1.0));
-      var hz = textureLoad(hiz, vec2<i32>(x0, y0), mip).r;
-      if (x1 != x0 || y1 != y0) {
-        let d1 = textureLoad(hiz, vec2<i32>(x1, y0), mip).r;
-        let d2 = textureLoad(hiz, vec2<i32>(x0, y1), mip).r;
-        let d3 = textureLoad(hiz, vec2<i32>(x1, y1), mip).r;
-        hz = min(min(hz, d1), min(d2, d3));
-      }
-      let dn = near / (dist - r);
-      if (dn * 1.02 < hz) {
-        if (u.cfg3.w > 0.5) {
-          let rs = atomicAdd(&qctl[Q_REJ], 1u);
-          if (rs < arrayLength(&hz_rej)) {
-            hz_rej[rs] = pid;
-          }
-        }
-        return false;
+  if (hiz_rejects(c, r)) {
+    if (u.cfg3.w > 0.5) {
+      let rs = atomicAdd(&qctl[Q_REJ], 1u);
+      if (rs < arrayLength(&hz_rej)) {
+        hz_rej[rs] = pid;
       }
     }
+    return false;
   }
 
   return true;
+}
+
+// The one `lists` entry packing (decoded by shader.wgsl vs); used by the DFS, its phase-2 twin and emit_tile.
+fn pack_list(pid: u32, e0: u32, e1: u32, e2: u32, e3: u32, d: u32, txl: u32, tyl: u32, txh: u32, tyh: u32) -> vec4<u32> {
+  return vec4<u32>(pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u), e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u), txl, tyl);
 }
 
 @compute @workgroup_size(64)
@@ -157,6 +175,11 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!patch_visible(pid)) {
     return;
   }
+  dfs_emit(pid, false);
+}
+
+// Per-patch DFS refinement and tile emission. `second` selects the phase-2 outputs (lists2/args2) instead of lists/args.
+fn dfs_emit(pid: u32, second: bool) {
   let pb = pbs[pid];
   let r = patch_r(pid);
 
@@ -244,15 +267,43 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let e2 = lv_of(n2, capl);
     let e3 = lv_of(n3, capl);
     let lvl = max(max(e0, e1), max(e2, e3));
+    if (second) {
+      let slot2 = atomicAdd(&args2[lvl * 5u + 1u], 1u);
+      if (slot2 >= cap) {
+        atomicSub(&args2[lvl * 5u + 1u], 1u);
+        atomicAdd(&args2[STAT + 3u], 1u);
+      } else {
+        lists2[lvl * cap + slot2] = pack_list(pid, e0, e1, e2, e3, d, txl, tyl, txh, tyh);
+        atomicAdd(&args2[STAT + 2u], 1u);
+      }
+      continue;
+    }
     let slot = atomicAdd(&args[lvl * 5u + 1u], 1u);
     if (slot >= cap) {
       atomicSub(&args[lvl * 5u + 1u], 1u);
       atomicAdd(&args[STAT + 3u], 1u);
     } else {
-      lists[lvl * cap + slot] = vec4<u32>(pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u), e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u), txl, tyl);
+      lists[lvl * cap + slot] = pack_list(pid, e0, e1, e2, e3, d, txl, tyl, txh, tyh);
       atomicAdd(&args[STAT + 2u], 1u);
     }
   }
+}
+
+// Phase 2: one thread per patch recorded in hz_rej (count in qctl[Q_REJ], dispatch rounded up by the host).
+// Re-runs only the Hi-Z test (same patch_r radius) against the rebuilt Hi-Z; survivors take the same DFS and
+// `pack_list` packing as phase 1 but write lists2/args2, so the phase-1 outputs stay untouched.
+@compute @workgroup_size(64)
+fn recull(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= min(atomicLoad(&qctl[Q_REJ]), arrayLength(&hz_rej))) {
+    return;
+  }
+  let pid = hz_rej[i];
+  let c = pbs[pid].c.xyz;
+  if (hiz_rejects(c, patch_r(pid))) {
+    return;
+  }
+  dfs_emit(pid, true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -318,7 +369,7 @@ fn emit_tile(pid: u32, d: u32, txl: u32, tyl: u32, txh: u32, tyh: u32, n: array<
     atomicSub(&args[lvl * 5u + 1u], 1u);
     atomicAdd(&args[STAT + 3u], 1u);
   } else {
-    lists[lvl * cap + slot] = vec4<u32>(pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u), e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u), txl, tyl);
+    lists[lvl * cap + slot] = pack_list(pid, e0, e1, e2, e3, d, txl, tyl, txh, tyh);
     atomicAdd(&args[STAT + 2u], 1u);
   }
 }

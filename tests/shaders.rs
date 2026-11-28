@@ -61,15 +61,17 @@ fn cull_has_node_queue_entry_points() {
     }
     assert!(src.contains("if (!patch_visible(pid))"), "cull and seed must share patch_visible");
     assert_eq!(src.matches("if (!patch_visible(pid))").count(), 2, "cull and seed must share patch_visible");
+    assert!(src.contains("fn recull("), "phase 2 entry point");
 }
 
 #[test]
 fn queue_emit_uses_the_same_list_packing_as_the_dfs() {
     let src = include_str!("../src/cull.wgsl");
     let pack = "e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u)";
-    assert_eq!(src.matches(pack).count(), 2, "dfs emit and emit_tile must pack identically");
+    assert_eq!(src.matches(pack).count(), 1, "the packing lives only in pack_list");
+    assert_eq!(src.matches("= pack_list(").count(), 3, "dfs (both phases) and emit_tile must go through pack_list");
     let pid = "pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u)";
-    assert_eq!(src.matches(pid).count(), 2);
+    assert_eq!(src.matches(pid).count(), 1);
 }
 
 #[test]
@@ -82,14 +84,29 @@ fn queue_node_word0_packs_pid_above_six_depth_bits() {
 #[test]
 fn hiz_rejected_patches_are_recorded_only_on_the_hiz_reject_path() {
     let src = include_str!("../src/cull.wgsl");
-    assert_eq!(src.matches("hz_rej[").count(), 1, "exactly one write to the rejected list");
-    let hiz = &src[src.find("if (u.cfg1.w > 0.5) {").unwrap()..];
-    let hiz = &hiz[..hiz.find("@compute").unwrap()];
-    let w = hiz.find("hz_rej[rs] = pid;").expect("rejected write must sit inside the Hi-Z block");
-    let rej = &hiz[..w];
-    assert!(rej.contains("if (dn * 1.02 < hz) {"), "write must follow the Hi-Z reject condition");
-    assert!(rej.contains("if (u.cfg3.w > 0.5) {"), "write must be gated by cfg3.w");
-    assert!(rej.contains("atomicAdd(&qctl[Q_REJ], 1u)"), "count goes through Q_REJ");
-    assert!(hiz.contains("if (rs < arrayLength(&hz_rej))"), "write must be bounds-checked");
+    assert_eq!(src.matches("hz_rej[").count(), 2, "one write (patch_visible) and one read (recull)");
+    assert_eq!(src.matches("hz_rej[rs] = pid;").count(), 1, "exactly one write to the rejected list");
+    let pv = &src[src.find("fn patch_visible(").unwrap()..];
+    let pv = &pv[..pv.find("\n}\n").unwrap()];
+    let reject = pv.find("if (hiz_rejects(c, r)) {").expect("patch_visible must call hiz_rejects");
+    let w = pv.find("hz_rej[rs] = pid;").expect("rejected write must sit in patch_visible");
+    assert!(w > reject, "write must follow the Hi-Z reject condition");
+    assert!(pv[reject..w].contains("if (u.cfg3.w > 0.5) {"), "write must be gated by cfg3.w");
+    assert!(pv[reject..w].contains("atomicAdd(&qctl[Q_REJ], 1u)"), "count goes through Q_REJ");
+    assert!(pv.contains("if (rs < arrayLength(&hz_rej))"), "write must be bounds-checked");
     assert!(src.contains("atomicStore(&qctl[Q_REJ], 0u);"), "reset must clear the count");
+}
+
+#[test]
+fn recull_reuses_patch_r_hiz_test_and_list_packing() {
+    let src = include_str!("../src/cull.wgsl");
+    let rc = &src[src.find("fn recull(").unwrap()..];
+    let rc = &rc[..rc.find("\n}\n").unwrap()];
+    assert!(rc.contains("hiz_rejects(c, patch_r(pid))"), "recull must use the shared Hi-Z test and patch_r");
+    assert!(rc.contains("dfs_emit(pid, true)"), "survivors take the shared DFS into lists2/args2");
+    assert!(!rc.contains("hz_rej[rs]") && !rc.contains("atomicAdd(&qctl[Q_REJ]"), "phase 2 must not record rejects");
+    assert!(!rc.contains("patch_visible("), "phase 2 re-tests Hi-Z only");
+    assert!(src.contains("fn dfs_emit(pid: u32, second: bool)"));
+    assert_eq!(src.matches("pack_list(pid, e0, e1, e2, e3, d, txl, tyl, txh, tyh)").count(), 3, "dfs phase 1, dfs phase 2 and emit_tile");
+    assert!(src.contains("@group(0) @binding(13) var<storage, read_write> lists2") && src.contains("@group(0) @binding(14) var<storage, read_write> args2"));
 }
