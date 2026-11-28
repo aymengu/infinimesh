@@ -1908,6 +1908,34 @@ fn border_mismatch(a: &[f32], scale_a: f32, edge_a: u32, b: &[f32], scale_b: f32
     Some(worst)
 }
 
+/// Makes two tiles agree on a shared edge: each pair of border texels is replaced by the world-space mean
+/// (a * scale_a + b * scale_b) / 2, stored back as mean / own scale. Interior texels and other edges are not touched.
+/// Returns the largest |texel| of each whole tile afterwards: it can grow when the scales differ, so the caller must raise
+/// `dmax` to these values. None (nothing written) for bad sizes, edges, non-positive or non-finite scales or non-finite texels.
+#[allow(dead_code)]
+fn reconcile_border(a: &mut [f32], scale_a: f32, edge_a: u32, b: &mut [f32], scale_b: f32, edge_b: u32, d: u32, reversed: bool) -> Option<(f32, f32)> {
+    let s = d as usize + 1;
+    if d < 1 || a.len() != s * s || b.len() != s * s || !(scale_a > 0.0 && scale_a.is_finite() && scale_b > 0.0 && scale_b.is_finite()) {
+        return None;
+    }
+    if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(s);
+    for i in 0..=d {
+        let (xa, ya) = edge_texel(d, edge_a, i)?;
+        let (xb, yb) = edge_texel(d, edge_b, neighbour_index(i, d, reversed)?)?;
+        pairs.push((ya as usize * s + xa as usize, yb as usize * s + xb as usize));
+    }
+    for (ia, ib) in pairs {
+        let mean = (a[ia] * scale_a + b[ib] * scale_b) * 0.5;
+        a[ia] = mean / scale_a;
+        b[ib] = mean / scale_b;
+    }
+    let mx = |t: &[f32]| t.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    Some((mx(a), mx(b)))
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7453,5 +7481,66 @@ mod border_mismatch_tests {
         assert_eq!(border_mismatch(&a, 3.0, 4, &b, 1.5, 3, D, false), None);
         assert_eq!(border_mismatch(&a[..10], 3.0, 1, &b, 1.5, 3, D, false), None);
         assert_eq!(border_mismatch(&a, f32::NAN, 1, &b, 1.5, 3, D, false), None);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_border_tests {
+    use super::*;
+
+    const D: u32 = 4;
+
+    fn tiles() -> (Vec<f32>, Vec<f32>) {
+        let a: Vec<f32> = (0..25).map(|i| (i % 7) as f32 * 0.01).collect();
+        let b: Vec<f32> = (0..25).map(|i| (i % 5) as f32 * -0.02).collect();
+        (a, b)
+    }
+
+    #[test]
+    fn mismatch_is_zero_after_and_interior_is_untouched() {
+        for rev in [false, true] {
+            let (mut a, mut b) = tiles();
+            let (a0, b0) = (a.clone(), b.clone());
+            assert!(border_mismatch(&a, 3.0, 1, &b, 1.5, 3, D, rev).unwrap() > 0.0);
+            reconcile_border(&mut a, 3.0, 1, &mut b, 1.5, 3, D, rev).unwrap();
+            assert!(border_mismatch(&a, 3.0, 1, &b, 1.5, 3, D, rev).unwrap() < 1e-6);
+            for y in 1..D as usize {
+                for x in 1..D as usize {
+                    assert_eq!(a[y * 5 + x], a0[y * 5 + x]);
+                    assert_eq!(b[y * 5 + x], b0[y * 5 + x]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idempotent() {
+        let (mut a, mut b) = tiles();
+        reconcile_border(&mut a, 3.0, 1, &mut b, 1.5, 3, D, true).unwrap();
+        let (a1, b1) = (a.clone(), b.clone());
+        reconcile_border(&mut a, 3.0, 1, &mut b, 1.5, 3, D, true).unwrap();
+        for i in 0..25 {
+            assert!((a[i] - a1[i]).abs() < 1e-7 && (b[i] - b1[i]).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn returned_max_is_exact_and_equal_scales_never_grow_it() {
+        let (mut a, mut b) = tiles();
+        let before = (a.iter().fold(0.0f32, |m, v| m.max(v.abs())), b.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        let (ma, mb) = reconcile_border(&mut a, 2.0, 0, &mut b, 2.0, 2, D, false).unwrap();
+        assert_eq!(ma, a.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        assert_eq!(mb, b.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        assert!(ma <= before.0.max(before.1) + 1e-7 && mb <= before.0.max(before.1) + 1e-7);
+    }
+
+    #[test]
+    fn bad_input_writes_nothing() {
+        let (mut a, mut b) = tiles();
+        let (a0, b0) = (a.clone(), b.clone());
+        assert!(reconcile_border(&mut a, 0.0, 1, &mut b, 1.5, 3, D, false).is_none());
+        assert!(reconcile_border(&mut a, 1.0, 9, &mut b, 1.5, 3, D, false).is_none());
+        assert!(reconcile_border(&mut a[..9].to_vec(), 1.0, 1, &mut b, 1.5, 3, D, false).is_none());
+        assert_eq!((a, b), (a0, b0));
     }
 }
