@@ -70,6 +70,8 @@ struct Uniforms {
     cfg2: [f32; 4],
     cfg3: [f32; 4],
     vpr: [f32; 4],
+    /// x = patch blend for `eval_pos` (0.75 default, see `blend_for`), yzw reserved (0)
+    cfg4: [f32; 4],
 }
 
 #[repr(C)]
@@ -6088,6 +6090,7 @@ impl State {
             ],
             cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, self.q_cap as f32, if self.phase2 { 1.0 } else { 0.0 }],
             vpr: [vx / w, vy / h, vw / w, vh / h],
+            cfg4: [blend_for(false), 0.0, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
         if self.phase2 {
