@@ -2094,10 +2094,23 @@ fn level_quads(level: u32) -> f64 {
 /// improving at `TILE_LEVEL`, because detail below the stored tile resolution is interpolated, not real. Bad values give 0.
 #[allow(dead_code)]
 fn geom_err_at_level(info: &PatchSelfInfo, level: u32) -> f32 {
+    let e = effective_geom_err(info);
+    if e == 0.0 {
+        return 0.0;
+    }
+    e * 0.5f32.powi(level.min(TILE_LEVEL as u32) as i32)
+}
+
+/// SAGE: `geom_err` made conservative for records that may be wrong. Factor 1 + 0.5 * u + 0.5 * a with u = uncertainty / 255 and
+/// a = age_frames / (age_frames + 64) (saturating), so 1.0 for a fresh exact record and at most 2.0. Bad `geom_err` gives 0.
+#[allow(dead_code)]
+fn effective_geom_err(info: &PatchSelfInfo) -> f32 {
     if !(info.geom_err.is_finite() && info.geom_err > 0.0) {
         return 0.0;
     }
-    info.geom_err * 0.5f32.powi(level.min(TILE_LEVEL as u32) as i32)
+    let u = info.uncertainty as f32 / 255.0;
+    let a = info.age_frames as f32 / (info.age_frames as f32 + 64.0);
+    info.geom_err * (1.0 + 0.5 * u + 0.5 * a)
 }
 
 /// Importance-weighted error removed by going from `level` to `level + 1`. 0 at or beyond `TILE_LEVEL`; negative or
@@ -8342,5 +8355,50 @@ mod sage_stable_tests {
         }
         assert_eq!(allocate_levels_stable(&[1, 2], &f, 9_000.0, 1), allocate_levels(&f, 9_000.0));
         assert!(allocate_levels_stable(&[], &[], 10.0, 1).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effective_err_tests {
+    use super::*;
+
+    fn inf(err: f32, unc: u8, age: u16) -> PatchSelfInfo {
+        PatchSelfInfo { geom_err: err, disp_max: 0.0, curvature: 0.0, uncertainty: unc, tile_state: 1, age_frames: age }
+    }
+
+    #[test]
+    fn identity_when_fresh_and_exact() {
+        assert_eq!(effective_geom_err(&inf(1.5, 0, 0)), 1.5);
+        assert_eq!(geom_err_at_level(&inf(1.0, 0, 0), 3), 0.125);
+    }
+
+    #[test]
+    fn monotone_and_bounded() {
+        let (mut last_u, mut last_a) = (0.0f32, 0.0f32);
+        for u in 0..=255u32 {
+            let e = effective_geom_err(&inf(1.0, u as u8, 0));
+            assert!(e >= last_u && e <= 1.5 + 1e-6);
+            last_u = e;
+        }
+        for a in [0u16, 1, 10, 100, 1000, u16::MAX] {
+            let e = effective_geom_err(&inf(1.0, 0, a));
+            assert!(e >= last_a && e <= 1.5 + 1e-6);
+            last_a = e;
+        }
+        let worst = effective_geom_err(&inf(1.0, 255, u16::MAX));
+        assert!(worst <= 2.0 && worst > 1.99);
+    }
+
+    #[test]
+    fn bad_values_give_zero() {
+        assert_eq!(effective_geom_err(&inf(f32::NAN, 255, 9)), 0.0);
+        assert_eq!(effective_geom_err(&inf(-1.0, 0, 0)), 0.0);
+        assert_eq!(geom_err_at_level(&inf(f32::INFINITY, 0, 0), 2), 0.0);
+    }
+
+    #[test]
+    fn uncertain_patch_wants_more_detail() {
+        let (a, b) = (inf(1.0, 0, 0), inf(1.0, 200, 500));
+        assert!(refine_gain(&b, 2, 1.0) > refine_gain(&a, 2, 1.0));
     }
 }
