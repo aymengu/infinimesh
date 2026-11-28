@@ -2325,6 +2325,51 @@ fn self_info_from_patch(p: &[Vec3; 4], n: &[Vec3; 4], disp_max: f32) -> PatchSel
     PatchSelfInfo { geom_err: fin(geom_err), disp_max: fin(disp_max), curvature: fin(ang * 0.25), uncertainty: 0, tile_state: 0, age_frames: 0 }
 }
 
+/// SAGE: the three per-frame budgets. `quads` = drawn quads (GPU work), `resident_bytes` = displacement tiles kept in memory,
+/// `upload_bytes` = tile bytes sent to the GPU this frame (bandwidth).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+struct SageBudgets {
+    quads: f64,
+    resident_bytes: u64,
+    upload_bytes: u64,
+}
+
+/// Frames after which a waiting upload jumps the queue (see `plan_uploads`).
+#[allow(dead_code)]
+const PLAN_UPLOAD_AGE_CAP: u16 = 120;
+
+/// SAGE decision for one frame. `levels` per patch, `resident[i]` = keep patch i's tile, `uploads` = patch indices whose stale
+/// tile is re-uploaded this frame, in upload order.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+struct FramePlan {
+    levels: Vec<u32>,
+    resident: Vec<bool>,
+    uploads: Vec<usize>,
+}
+
+/// SAGE: one plan under all three budgets. Levels = `allocate_levels_stable` (quads). Residency = `plan_residency` on the
+/// patches' records (memory; every tile costs `tile_bytes`). Uploads = resident patches whose tile is stale (`tile_state` 3)
+/// through `plan_uploads` (bandwidth, `PLAN_UPLOAD_AGE_CAP` starvation guard). Levels are chosen from geometry alone: the
+/// residency flag only says whether displacement detail exists for that patch, it never changes the level. Budgets hold as
+/// documented by the three planners (dirty tiles stay resident and one starved upload per frame may exceed their budgets).
+/// `prev_levels` of another length is ignored. Deterministic. Not wired.
+#[allow(dead_code)]
+fn plan_frame(prev_levels: &[u32], patches: &[SagePatch], tile_bytes: u64, budgets: &SageBudgets, max_step: u32) -> FramePlan {
+    let levels = allocate_levels_stable(prev_levels, patches, budgets.quads, max_step);
+    let infos: Vec<PatchSelfInfo> = patches.iter().map(|p| p.info).collect();
+    let importance: Vec<f32> = patches.iter().map(|p| p.importance).collect();
+    let resident = plan_residency(&infos, &importance, tile_bytes, budgets.resident_bytes);
+    let waiting: Vec<usize> = (0..patches.len()).filter(|&i| resident[i] && infos[i].tile_state == 3).collect();
+    let items: Vec<UploadItem> = waiting
+        .iter()
+        .map(|&i| UploadItem { importance: importance[i], age_frames: infos[i].age_frames, bytes: tile_bytes })
+        .collect();
+    let uploads = plan_uploads(&items, budgets.upload_bytes, PLAN_UPLOAD_AGE_CAP).into_iter().map(|k| waiting[k]).collect();
+    FramePlan { levels, resident, uploads }
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8499,5 +8544,80 @@ mod sage_scale_tests {
         assert!(levels_quads(&a) <= budget && levels_quads(&b) <= budget && levels_quads(&s) <= budget);
         assert!(weighted_error(&p, &a) <= weighted_error(&p, &b));
         assert!(el < 5.0, "took {el}s");
+    }
+}
+
+#[cfg(test)]
+mod frame_plan_tests {
+    use super::*;
+
+    fn scene(n: usize, seed: u64, dirty: bool) -> Vec<SagePatch> {
+        let mut s = seed;
+        let mut r = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32) / (1u64 << 31) as f32
+        };
+        (0..n)
+            .map(|_| {
+                let st = (r() * 4.0) as u8;
+                SagePatch {
+                    info: PatchSelfInfo {
+                        geom_err: 0.05 + 4.0 * r() * r(),
+                        disp_max: r(),
+                        curvature: r(),
+                        uncertainty: 0,
+                        tile_state: if st == 2 && !dirty { 1 } else { st },
+                        age_frames: (r() * 100.0) as u16,
+                    },
+                    importance: r(),
+                    distance: 1.0 + 60.0 * r(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_three_budgets_hold() {
+        for seed in 1..6 {
+            let p = scene(400, seed, false);
+            for (q, m, u) in [(500.0, 0u64, 0u64), (3_000.0, 40_000, 8_000), (60_000.0, 400_000, 80_000), (1e7, 1 << 40, 1 << 40)] {
+                let b = SageBudgets { quads: q, resident_bytes: m, upload_bytes: u };
+                let plan = plan_frame(&vec![0; 400], &p, 1_000, &b, 2);
+                assert!(levels_quads(&plan.levels) <= q.max(400.0));
+                assert!(plan.resident.iter().filter(|&&k| k).count() as u64 * 1_000 <= m);
+                assert!(plan.uploads.len() as u64 * 1_000 <= u);
+                for &i in &plan.uploads {
+                    assert!(plan.resident[i] && p[i].info.tile_state == 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_budgets_and_empty_input() {
+        let p = scene(50, 3, false);
+        let plan = plan_frame(&[], &p, 1_000, &SageBudgets { quads: 0.0, resident_bytes: 0, upload_bytes: 0 }, 1);
+        assert!(plan.levels.iter().all(|&l| l == 0) && plan.resident.iter().all(|&k| !k) && plan.uploads.is_empty());
+        let e = plan_frame(&[], &[], 1_000, &SageBudgets { quads: 10.0, resident_bytes: 10, upload_bytes: 10 }, 1);
+        assert_eq!(e, FramePlan { levels: vec![], resident: vec![], uploads: vec![] });
+    }
+
+    #[test]
+    fn dirty_tiles_stay_resident_even_over_budget() {
+        let p = scene(100, 5, true);
+        let plan = plan_frame(&[], &p, 1_000, &SageBudgets { quads: 1e4, resident_bytes: 0, upload_bytes: 0 }, 1);
+        for i in 0..100 {
+            assert_eq!(plan.resident[i], p[i].info.tile_state == 2);
+        }
+    }
+
+    #[test]
+    fn deterministic_and_levels_follow_the_stable_allocator() {
+        let p = scene(200, 9, true);
+        let b = SageBudgets { quads: 20_000.0, resident_bytes: 100_000, upload_bytes: 20_000 };
+        let prev = allocate_levels(&p, 20_000.0);
+        let a = plan_frame(&prev, &p, 1_000, &b, 1);
+        assert_eq!(a, plan_frame(&prev, &p, 1_000, &b, 1));
+        assert_eq!(a.levels, allocate_levels_stable(&prev, &p, 20_000.0, 1));
     }
 }
