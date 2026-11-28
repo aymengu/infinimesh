@@ -1511,6 +1511,7 @@ enum Action {
     ToggleSculpt,
     ToggleNoise,
     ToggleVsync,
+    ToggleCtrlV2,
     ToggleCull,
     CycleBrush,
     ToggleFollow,
@@ -1658,7 +1659,7 @@ impl BudgetParams {
 
 /// Budget controller v2. Drawn quads fall as 1/scale^2, so the exact correction for a load ratio r = max(quads / budget,
 /// gpu_ms / gpu_budget) is sqrt(r / centre), centre = the middle of the deadband. The factor is rate limited per frame
-/// (temporal stability) and the result clamped like `next_lod_scale`. Non-finite inputs keep the scale. Not wired.
+/// (temporal stability) and the result clamped like `next_lod_scale`. Non-finite inputs keep the scale. Wired behind the "Budget controller v2" toggle (key K, default off); gpu_ms is not fed yet (0).
 #[allow(dead_code)]
 fn next_lod_scale_v2(scale: f32, drawn_quads: f64, gpu_ms: f32, p: &BudgetParams) -> f32 {
     if !scale.is_finite() || !drawn_quads.is_finite() || !(p.quad_budget > 0.0) {
@@ -2590,6 +2591,9 @@ struct State {
     render_bg2: Option<wgpu::BindGroup>,
     phase2: bool,
     phase2_stats: [u32; 2],
+    ctrl_v2: bool,
+    ctrl_dq: f64,
+    ctrl_step: f32,
     cs_seed: wgpu::ComputePipeline,
     cs_next: wgpu::ComputePipeline,
     cs_expand: wgpu::ComputePipeline,
@@ -3157,6 +3161,9 @@ impl State {
             render_bg2: None,
             phase2: false,
             phase2_stats: [0; 2],
+            ctrl_v2: false,
+            ctrl_dq: 0.0,
+            ctrl_step: 0.0,
             cs_seed,
             cs_next,
             cs_expand,
@@ -4422,6 +4429,7 @@ impl State {
             }
             Action::ToggleLod => self.lod = !self.lod,
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
+            Action::ToggleCtrlV2 => self.ctrl_v2 = !self.ctrl_v2,
             Action::TogglePhase2 => {
                 self.phase2 = !self.phase2;
                 self.rebuild_bgs();
@@ -4726,7 +4734,14 @@ impl State {
             for l in 0..NL {
                 dq += self.stats[l * 5 + 1] as f64 * 4f64.powi(l as i32);
             }
-            self.lod_scale = next_lod_scale(self.lod_scale, dq);
+            let old = self.lod_scale;
+            self.lod_scale = if self.ctrl_v2 {
+                next_lod_scale_v2(old, dq, 0.0, &BudgetParams::DEFAULT)
+            } else {
+                next_lod_scale(old, dq)
+            };
+            self.ctrl_dq = dq;
+            self.ctrl_step = (self.lod_scale / old.max(1e-6)).ln().abs();
         }
         let planes = frustum_planes(&vp);
         let mut pl = [[0.0f32; 4]; 5];
@@ -5052,6 +5067,8 @@ impl State {
             ui.toggle(ix, y, iwr, "VSync", self.vsync, Action::ToggleVsync, accent);
             y += 30.0;
             ui.toggle(ix, y, iwr, "Noise", self.noise, Action::ToggleNoise, accent);
+            y += 30.0;
+            ui.toggle(ix, y, iwr, "Budget controller v2", self.ctrl_v2, Action::ToggleCtrlV2, accent);
         }
 
         // ---------------- BOTTOM PANEL ----------------
@@ -5093,6 +5110,11 @@ impl State {
                 if self.phase2 {
                     rows.push(("Phase 2 · Hi-Z rejected", self.phase2_stats[1] as u64, 0x5b6472u32));
                     rows.push(("Phase 2 · recovered tiles", self.phase2_stats[0] as u64, accent));
+                }
+                if self.ctrl_v2 {
+                    rows.push(("Ctrl v2 · LOD scale x100", (self.lod_scale * 100.0) as u64, accent));
+                    rows.push(("Ctrl v2 · drawn quads", self.ctrl_dq as u64, accent));
+                    rows.push(("Ctrl v2 · scale step x1000 (pop proxy)", (self.ctrl_step * 1000.0) as u64, 0x5b6472u32));
                 }
                 for (l, n, col) in rows.iter() {
                     ui.textc(ix, y + 7.0, 12.0, l, txt);
@@ -5508,6 +5530,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyG => s.apply(Action::ToggleDeform),
                         KeyCode::KeyD => s.apply(Action::ToggleNoise),
                         KeyCode::KeyV => s.apply(Action::ToggleVsync),
+                        KeyCode::KeyK => s.apply(Action::ToggleCtrlV2),
                         KeyCode::KeyC => s.apply(Action::ToggleCull),
                         KeyCode::KeyR => s.cam = Camera::new(),
                         KeyCode::KeyX => s.reset_sculpt = true,
