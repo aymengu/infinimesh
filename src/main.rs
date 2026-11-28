@@ -2810,6 +2810,7 @@ fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], c
 fn run_sage_path_px(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig, px: Option<&[Vec<f32>]>) -> Vec<SageFrameMetrics> {
     let mut prev: Vec<u32> = Vec::new();
     let mut prev_vis: Vec<bool> = Vec::new();
+    let mut prev_live_flag: Vec<bool> = Vec::new();
     let mut hold = VisibleHold::default();
     let mut out = Vec::with_capacity(frames.len());
     for (f, all) in frames.iter().enumerate() {
@@ -2819,6 +2820,7 @@ fn run_sage_path_px(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>]
         let live: Vec<usize> = (0..held.len()).filter(|&i| held[i].importance > 0.0).collect();
         let p: Vec<SagePatch> = live.iter().map(|&i| held[i]).collect();
         let prev_live: Vec<u32> = if prev.len() == all.len() { live.iter().map(|&i| prev[i]).collect() } else { Vec::new() };
+        let was_live: Vec<bool> = live.iter().map(|&i| prev_live_flag.get(i).copied().unwrap_or(false)).collect();
         let t0 = std::time::Instant::now();
         let full: Vec<u32> = match mode {
             SageMode::Original => distance_lod_levels(all, cfg.budget),
@@ -2827,11 +2829,15 @@ fn run_sage_path_px(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>]
                     SageMode::ImprovedLod => distance_lod_levels(&p, cfg.budget),
                     SageMode::SelfDescribing => allocate_levels(&p, cfg.budget),
                     SageMode::Perceptual => allocate_levels_floor(&p, cfg.budget, cfg.decay, cfg.floor_frac, 0.0),
-                    SageMode::Temporal => allocate_levels_stable(&prev_live, &p, cfg.budget, cfg.max_step),
+                    SageMode::Temporal => {
+                        let pl = if prev_live.len() == p.len() { entry_prev(&prev_live, &was_live, &allocate_levels(&p, cfg.budget)) } else { prev_live.clone() };
+                        allocate_levels_stable(&pl, &p, cfg.budget, cfg.max_step)
+                    }
                     _ => {
                         let caps: Vec<u32> = p.iter().map(|x| stop_level(&x.info, cfg.decay, cfg.floor_frac, cfg.px_per_unit, cfg.min_px)).collect();
                         let target = allocate_levels_capped(&p, cfg.budget, cfg.decay, cfg.floor_frac, &caps);
                         if prev_live.len() == target.len() {
+                            let prev_live = entry_prev(&prev_live, &was_live, &target);
                             let lim: Vec<u32> = target.iter().zip(&prev_live).map(|(&t, &q)| t.clamp(q.saturating_sub(cfg.max_step), q + cfg.max_step).min(TILE_LEVEL as u32)).collect();
                             if levels_quads(&lim) <= cfg.budget.max(p.len() as f64) { lim } else { target }
                         } else {
@@ -2865,9 +2871,21 @@ fn run_sage_path_px(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>]
         let pop_vis = if prev.len() == full.len() && prev_vis.len() == full.len() { vis.iter().filter(|&&i| prev_vis[i]).map(|&i| (full[i] as i64 - prev[i] as i64).unsigned_abs() as f32).sum() } else { 0.0 };
         out.push(SageFrameMetrics { mode, frame: f, quads: if mode == SageMode::Original { levels_quads(&full) } else { live.iter().map(|&i| level_quads(full[i])).sum() }, weighted_error, pop, cache_hit, cpu_ms, gpu_ms: None, pop_vis, err_px_mean, err_px_max });
         prev_vis = all.iter().map(|p| p.importance > 0.0).collect();
+        prev_live_flag = (0..held.len()).map(|i| held[i].importance > 0.0).collect();
         prev = full;
     }
     out
+}
+
+/// Entering patches (live now, not live in the previous frame) take their plain allocator target as `prev`, so the `max_step`
+/// limit does not make them climb from level 0 over several frames; patches live in both frames keep `prev`. All slices are
+/// indexed by live patch and must have equal length, otherwise `prev` is returned unchanged. Used by modes E and F in `run_sage_path`.
+#[allow(dead_code)]
+fn entry_prev(prev: &[u32], was_live: &[bool], target: &[u32]) -> Vec<u32> {
+    if prev.len() != was_live.len() || prev.len() != target.len() {
+        return prev.to_vec();
+    }
+    prev.iter().zip(was_live).zip(target).map(|((&p, &w), &t)| if w { p } else { t }).collect()
 }
 
 /// State of `hold_visible`: the last visible importance of each patch and the frames since it was visible.
@@ -11659,13 +11677,24 @@ mod sage_entry_lag_tests {
     }
 
     #[test]
-    fn entering_patch_climbs_one_level_per_frame_in_mode_e() {
+    fn entering_patch_reaches_target_in_first_frame_in_e_and_f() {
         let (frames, tabs, cfg) = scene();
+        for mode in [SageMode::Temporal, SageMode::Full] {
+            let m = run_sage_path(mode, &frames, &tabs, &cfg);
+            // no climb: the entry frame already spends what the steady state spends
+            assert!((m[1].quads - m[5].quads).abs() < 1e-9, "{mode:?} entry {} vs steady {}", m[1].quads, m[5].quads);
+            assert!(m.iter().all(|f| f.quads <= cfg.budget.max(2.0) + 1e-9), "{mode:?} budget exceeded");
+        }
+        // plain B is the reference for the target in the entry frame (same level spend as E)
         let e = run_sage_path(SageMode::Temporal, &frames, &tabs, &cfg);
-        let b = run_sage_path(SageMode::ImprovedLod, &frames, &tabs, &cfg);
-        // in frame 1 the entering patch is at most 1 level up from 0, so E spends less than B right after the entry
-        assert!(e[1].quads < b[1].quads, "E {} vs B {}", e[1].quads, b[1].quads);
-        // and E needs several frames to catch up
-        assert!(e[2].quads > e[1].quads);
+        assert!(e[1].quads > 0.0);
+    }
+
+    #[test]
+    fn entry_prev_helper_only_changes_entering_patches() {
+        assert_eq!(entry_prev(&[0, 3, 5], &[false, true, false], &[4, 9, 2]), vec![4, 3, 2]);
+        assert_eq!(entry_prev(&[1, 2], &[true, true], &[9, 9]), vec![1, 2]);
+        assert_eq!(entry_prev(&[1, 2], &[true], &[9, 9]), vec![1, 2]); // length mismatch: unchanged
+        assert!(entry_prev(&[], &[], &[]).is_empty());
     }
 }
