@@ -16,12 +16,15 @@ struct PB {
 @group(0) @binding(9) var<storage, read> nodes_in: array<vec4<u32>>;
 @group(0) @binding(10) var<storage, read_write> nodes_out: array<vec4<u32>>;
 @group(0) @binding(11) var<storage, read_write> qctl: array<atomic<u32>>;
+// Patch ids the Hi-Z test rejected (phase 2 re-tests them); length is the capacity, count lives in qctl[Q_REJ].
+@group(0) @binding(12) var<storage, read_write> hz_rej: array<u32>;
 
 const NL: u32 = 10u;
 const STAT: u32 = 50u;
 const Q_OUT: u32 = 0u;
 const Q_IN: u32 = 1u;
 const Q_DISPATCH: u32 = 2u;
+const Q_REJ: u32 = 5u;
 
 fn edge_n(pa: vec3<f32>, pb: vec3<f32>) -> f32 {
   let a = u.view_proj * vec4<f32>(pa, 1.0);
@@ -48,6 +51,9 @@ fn reset(@builtin(local_invocation_index) i: u32) {
   }
   if (i < 6u) {
     atomicStore(&args[STAT + i], 0u);
+  }
+  if (i == 0u) {
+    atomicStore(&qctl[Q_REJ], 0u);
   }
 }
 
@@ -127,6 +133,12 @@ fn patch_visible(pid: u32) -> bool {
       }
       let dn = near / (dist - r);
       if (dn * 1.02 < hz) {
+        if (u.cfg3.w > 0.5) {
+          let rs = atomicAdd(&qctl[Q_REJ], 1u);
+          if (rs < arrayLength(&hz_rej)) {
+            hz_rej[rs] = pid;
+          }
+        }
         return false;
       }
     }

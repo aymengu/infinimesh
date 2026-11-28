@@ -78,3 +78,18 @@ fn queue_node_word0_packs_pid_above_six_depth_bits() {
     assert!(src.contains("return d | (pid << 6u);"));
     assert!(src.contains("let pid = w.x >> 6u;") && src.contains("let d = w.x & 63u;"));
 }
+
+#[test]
+fn hiz_rejected_patches_are_recorded_only_on_the_hiz_reject_path() {
+    let src = include_str!("../src/cull.wgsl");
+    assert_eq!(src.matches("hz_rej[").count(), 1, "exactly one write to the rejected list");
+    let hiz = &src[src.find("if (u.cfg1.w > 0.5) {").unwrap()..];
+    let hiz = &hiz[..hiz.find("@compute").unwrap()];
+    let w = hiz.find("hz_rej[rs] = pid;").expect("rejected write must sit inside the Hi-Z block");
+    let rej = &hiz[..w];
+    assert!(rej.contains("if (dn * 1.02 < hz) {"), "write must follow the Hi-Z reject condition");
+    assert!(rej.contains("if (u.cfg3.w > 0.5) {"), "write must be gated by cfg3.w");
+    assert!(rej.contains("atomicAdd(&qctl[Q_REJ], 1u)"), "count goes through Q_REJ");
+    assert!(hiz.contains("if (rs < arrayLength(&hz_rej))"), "write must be bounds-checked");
+    assert!(src.contains("atomicStore(&qctl[Q_REJ], 0u);"), "reset must clear the count");
+}

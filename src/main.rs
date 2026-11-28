@@ -2142,6 +2142,7 @@ struct State {
     cs_expand: wgpu::ComputePipeline,
     cs_drain: wgpu::ComputePipeline,
     q_ctl: wgpu::Buffer,
+    hz_rej: wgpu::Buffer,
     q_disp: wgpu::Buffer,
     q_nodes: [wgpu::Buffer; 2],
     q_cap: u32,
@@ -2340,6 +2341,7 @@ impl State {
                 ent(9, cs, sto(true)),
                 ent(10, cs, sto(false)),
                 ent(11, cs, sto(false)),
+                ent(12, cs, sto(false)),
                 ent(
                     7,
                     cs,
@@ -2583,6 +2585,12 @@ impl State {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let hz_rej = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hz_rej"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let q_disp = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qdisp"),
             size: 16,
@@ -2684,6 +2692,7 @@ impl State {
             cs_expand,
             cs_drain,
             q_ctl,
+            hz_rej,
             q_disp,
             q_nodes,
             q_cap: 0,
@@ -2871,6 +2880,7 @@ impl State {
                 wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[0].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[1].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
             ],
         }));
         self.cull_bg_b = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2889,6 +2899,7 @@ impl State {
                 wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[1].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[0].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
             ],
         }));
         self.brush_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -5681,7 +5692,7 @@ mod queue_wiring_tests {
     #[test]
     fn queue_bindings_match_the_shader() {
         let cull = include_str!("cull.wgsl");
-        for b in ["@binding(9) var<storage, read> nodes_in", "@binding(10) var<storage, read_write> nodes_out", "@binding(11) var<storage, read_write> qctl"] {
+        for b in ["@binding(9) var<storage, read> nodes_in", "@binding(10) var<storage, read_write> nodes_out", "@binding(11) var<storage, read_write> qctl", "@binding(12) var<storage, read_write> hz_rej"] {
             assert!(cull.contains(b), "cull.wgsl lost `{b}`");
         }
         assert!(cull.contains("const Q_DISPATCH: u32 = 2u;"), "copy offset 8 bytes in record_cull_queue");
