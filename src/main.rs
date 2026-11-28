@@ -2385,6 +2385,21 @@ fn mesh_self_infos(m: &Mesh) -> Vec<PatchSelfInfo> {
         .collect()
 }
 
+/// SAGE HUD diagnostics line (pure, for a later HUD hook): `SAGE q=<quads> e=<weighted error> | base q=<..> e=<..> | gain=<pct>%`.
+/// `levels` = allocator result, `baseline` = distance-LOD result for the same `patches`. Empty input gives `SAGE: no patches`.
+/// Non-finite numbers print as 0. Short ASCII, one String.
+#[allow(dead_code)]
+fn sage_hud_line(levels: &[u32], baseline: &[u32], patches: &[SagePatch]) -> String {
+    if patches.is_empty() {
+        return "SAGE: no patches".to_string();
+    }
+    let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let (qa, qb) = (levels_quads(levels), levels_quads(baseline));
+    let (ea, eb) = (fin(weighted_error(patches, levels)), fin(weighted_error(patches, baseline)));
+    let gain = if eb > 0.0 { fin((1.0 - ea / eb) * 100.0) } else { 0.0 };
+    format!("SAGE q={qa:.0} e={ea:.2} | base q={qb:.0} e={eb:.2} | gain={gain:.1}%")
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -8814,5 +8829,29 @@ mod mesh_self_info_tests {
         for i in mesh_self_infos(&m) {
             assert!(i.geom_err.is_finite() && i.curvature.is_finite());
         }
+    }
+}
+
+#[cfg(test)]
+mod hud_line_tests {
+    use super::*;
+
+    fn p(err: f32, imp: f32) -> SagePatch {
+        SagePatch { info: PatchSelfInfo { geom_err: err, disp_max: 0.0, curvature: 0.0, uncertainty: 0, tile_state: 1, age_frames: 0 }, importance: imp, distance: 1.0 }
+    }
+
+    #[test]
+    fn exact_format() {
+        // level 0: error 1*1 + 2*0.5 = 2.0 (base); level 1: 0.5 + 0.5 = 1.0 (alloc), quads 8 vs 2.
+        let ps = [p(1.0, 1.0), p(2.0, 0.5)];
+        assert_eq!(sage_hud_line(&[1, 1], &[0, 0], &ps), "SAGE q=8 e=1.00 | base q=2 e=2.00 | gain=50.0%");
+    }
+
+    #[test]
+    fn empty_and_non_finite() {
+        assert_eq!(sage_hud_line(&[], &[], &[]), "SAGE: no patches");
+        let s = sage_hud_line(&[0], &[0], &[p(f32::NAN, f32::INFINITY)]);
+        assert!(!s.contains("NaN") && !s.contains("inf"), "{s}");
+        assert!(s.is_ascii());
     }
 }
