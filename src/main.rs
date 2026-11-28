@@ -1505,6 +1505,7 @@ enum Action {
     ToggleLod,
     ToggleOcclusion,
     ToggleCullQueue,
+    TogglePhase2,
     ToggleWire,
     ToggleHeat,
     ToggleSculpt,
@@ -2168,6 +2169,12 @@ struct State {
     cull_bg: Option<wgpu::BindGroup>,
     cull_bg_b: Option<wgpu::BindGroup>,
     cs_qreset: wgpu::ComputePipeline,
+    cs_recull: wgpu::ComputePipeline,
+    uniform_buf2: wgpu::Buffer,
+    cull_bg2: Option<wgpu::BindGroup>,
+    render_bg2: Option<wgpu::BindGroup>,
+    phase2: bool,
+    phase2_stats: [u32; 2],
     cs_seed: wgpu::ComputePipeline,
     cs_next: wgpu::ComputePipeline,
     cs_expand: wgpu::ComputePipeline,
@@ -2484,6 +2491,7 @@ impl State {
         let cs_reset = mk_compute("reset", &bgl_cull, &cull_sm, "reset");
         let cs_cull = mk_compute("cull", &bgl_cull, &cull_sm, "cull");
         let cs_qreset = mk_compute("qreset", &bgl_cull, &cull_sm, "qreset");
+        let cs_recull = mk_compute("recull", &bgl_cull, &cull_sm, "recull");
         let cs_seed = mk_compute("seed", &bgl_cull, &cull_sm, "seed");
         let cs_next = mk_compute("next_round", &bgl_cull, &cull_sm, "next_round");
         let cs_expand = mk_compute("expand", &bgl_cull, &cull_sm, "expand");
@@ -2594,6 +2602,12 @@ impl State {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let uniform_buf2 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms2"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let brush_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("brush"),
             size: std::mem::size_of::<BrushU>() as u64,
@@ -2643,7 +2657,7 @@ impl State {
         let q_nodes = [q_dummy(), q_dummy()];
         let rb_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (ARGS_U32 * 4) as u64,
+            size: ((ARGS_U32 + 2) * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2722,6 +2736,12 @@ impl State {
             cs_reset,
             cs_cull,
             cs_qreset,
+            cs_recull,
+            uniform_buf2,
+            cull_bg2: None,
+            render_bg2: None,
+            phase2: false,
+            phase2_stats: [0; 2],
             cs_seed,
             cs_next,
             cs_expand,
@@ -2833,6 +2853,15 @@ impl State {
 
     /// Node work queue culling: seed, then one `next_round` + indirect `expand` per depth round, then `drain` (docs/DECISIONS.md).
     /// `cull_bg` binds (in = nodes[0], out = nodes[1]), `cull_bg_b` the swapped pair; seed writes nodes[0].
+    fn record_hiz(&self, enc: &mut wgpu::CommandEncoder) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hiz"), timestamp_writes: None });
+        for (k, (bg, dw, dh)) in self.hiz_bgs.iter().enumerate() {
+            pass.set_pipeline(if k == 0 { &self.cs_hiz_depth } else { &self.cs_hiz_mip });
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups((*dw + 7) / 8, (*dh + 7) / 8, 1);
+        }
+    }
+
     fn record_cull_queue(&self, enc: &mut wgpu::CommandEncoder, pc: u32) {
         let a = self.cull_bg.as_ref().unwrap();
         let b = self.cull_bg_b.as_ref().unwrap();
@@ -2886,6 +2915,9 @@ impl State {
 
     fn rebuild_bgs(&mut self) {
         self.resize_queue();
+        let (l2, hr) = alloc_phase2(&self.device, self.mesh.patch_count, self.mesh.list_cap, self.phase2);
+        self.mesh.lists2 = l2;
+        self.mesh.hz_rej = hr;
         let m = &self.mesh;
         self.render_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("render_bg"),
@@ -2939,6 +2971,39 @@ impl State {
                 wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
+            ],
+        }));
+        self.cull_bg2 = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cull_bg2"),
+            layout: &self.bgl_cull,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: m.verts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: m.quads.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: m.pbs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: m.dmax.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: m.lists.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.args_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.hiz.all) },
+                wgpu::BindGroupEntry { binding: 8, resource: m.cbs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: self.q_nodes[0].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[1].as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 12, resource: m.hz_rej.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: m.lists2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: self.args2_buf.as_entire_binding() },
+            ],
+        }));
+        self.render_bg2 = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render_bg2"),
+            layout: &self.bgl_render,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: m.verts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: m.quads.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: m.disp.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: m.lists2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: m.ptable.as_entire_binding() },
             ],
         }));
         self.brush_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3943,6 +4008,10 @@ impl State {
             }
             Action::ToggleLod => self.lod = !self.lod,
             Action::ToggleOcclusion => self.occlusion = !self.occlusion,
+            Action::TogglePhase2 => {
+                self.phase2 = !self.phase2;
+                self.rebuild_bgs();
+            }
             Action::ToggleCullQueue => {
                 self.cull_queue = !self.cull_queue;
                 self.rebuild_bgs();
@@ -4280,10 +4349,19 @@ impl State {
                 if self.noise { 0.4 } else { 0.25 },
                 if self.next_tile > 0 { DISP_CLAMP } else { 0.0 },
             ],
-            cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, self.q_cap as f32, 0.0],
+            cfg3: [self.mesh.list_cap as f32, TILE_LEVEL as f32, self.q_cap as f32, if self.phase2 { 1.0 } else { 0.0 }],
             vpr: [vx / w, vy / h, vw / w, vh / h],
         };
         self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uni));
+        if self.phase2 {
+            // Phase 2 tests against the Hi-Z rebuilt from this frame: its view is this frame's, Hi-Z test forced on, no re-recording.
+            let mut uni2 = uni;
+            uni2.prev_vp = vp.to_cols_array_2d();
+            uni2.proj = [p00, p11, p00, p11];
+            uni2.cfg1[3] = 1.0;
+            uni2.cfg3[3] = 0.0;
+            self.queue.write_buffer(&self.uniform_buf2, 0, bytemuck::bytes_of(&uni2));
+        }
 
         // ---- stats ----
         let st = self.stats;
@@ -4597,6 +4675,11 @@ impl State {
                     ("Stack/queue full", st[STAT_BASE + 4] as u64, 0xd9534f),
                     ("Guard / rounds left", st[STAT_BASE + 5] as u64, 0xd9534f),
                 ];
+                let mut rows = rows.to_vec();
+                if self.phase2 {
+                    rows.push(("Phase 2 · Hi-Z rejected", self.phase2_stats[1] as u64, 0x5b6472u32));
+                    rows.push(("Phase 2 · recovered tiles", self.phase2_stats[0] as u64, accent));
+                }
                 for (l, n, col) in rows.iter() {
                     ui.textc(ix, y + 7.0, 12.0, l, txt);
                     ui.textr(ix + iwc, y + 7.0, 12.0, &commas(*n), txt);
@@ -4808,13 +4891,48 @@ impl State {
             }
         }
 
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("hiz"), timestamp_writes: None });
-            for (k, (bg, dw, dh)) in self.hiz_bgs.iter().enumerate() {
-                pass.set_pipeline(if k == 0 { &self.cs_hiz_depth } else { &self.cs_hiz_mip });
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups((*dw + 7) / 8, (*dh + 7) / 8, 1);
+        self.record_hiz(&mut enc);
+
+        if self.phase2 {
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("recull"), timestamp_writes: None });
+                pass.set_bind_group(0, self.cull_bg2.as_ref().unwrap(), &[]);
+                pass.set_pipeline(&self.cs_recull);
+                pass.dispatch_workgroups((pc + 63) / 64, 1, 1);
             }
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("main_phase2"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let pi = (if self.wire { 2 } else { 0 }) + (if self.hw_cull { 1 } else { 0 });
+                let pipe = self.pipes[pi].as_ref().or(self.pipes[if self.hw_cull { 1 } else { 0 }].as_ref()).unwrap();
+                pass.set_pipeline(pipe);
+                pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
+                pass.set_bind_group(0, self.render_bg2.as_ref().unwrap(), &[]);
+                for l in 0..NL {
+                    pass.set_bind_group(1, &self.level_bg, &[(l * 256) as u32]);
+                    if l <= IDX_MAX {
+                        pass.set_index_buffer(self.index_bufs[l].slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed_indirect(&self.args2_buf, (l * 20) as u64);
+                    } else {
+                        pass.draw_indirect(&self.args2_buf, (l * 20) as u64);
+                    }
+                }
+            }
+            self.record_hiz(&mut enc);
         }
 
         {
@@ -4857,6 +4975,8 @@ impl State {
         let do_copy = !self.rb_pending;
         if do_copy {
             enc.copy_buffer_to_buffer(&self.args_buf, 0, &self.rb_buf, 0, (ARGS_U32 * 4) as u64);
+            enc.copy_buffer_to_buffer(&self.args2_buf, (STAT_BASE as u64 + 2) * 4, &self.rb_buf, (ARGS_U32 * 4) as u64, 4);
+            enc.copy_buffer_to_buffer(&self.q_ctl, 20, &self.rb_buf, ((ARGS_U32 + 1) * 4) as u64, 4);
         }
         self.queue.submit(Some(enc.finish()));
         self.window.pre_present_notify();
@@ -4899,6 +5019,7 @@ impl State {
                 let data = self.rb_buf.slice(..).get_mapped_range();
                 let v: &[u32] = bytemuck::cast_slice(&data[..]);
                 self.stats.copy_from_slice(&v[..ARGS_U32]);
+                self.phase2_stats = [v[ARGS_U32], v[ARGS_U32 + 1]];
             }
             self.rb_buf.unmap();
             self.rb_pending = false;
@@ -4971,6 +5092,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyL => s.apply(Action::ToggleLod),
                         KeyCode::KeyO => s.apply(Action::ToggleOcclusion),
                         KeyCode::KeyQ => s.apply(Action::ToggleCullQueue),
+                        KeyCode::KeyP => s.apply(Action::TogglePhase2),
                         KeyCode::KeyW => s.apply(Action::ToggleWire),
                         KeyCode::KeyH => s.apply(Action::ToggleHeat),
                         KeyCode::KeyS => s.apply(Action::ToggleSculpt),
