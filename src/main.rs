@@ -2516,6 +2516,8 @@ struct SageRunConfig {
     px_per_unit: f32,
     min_px: f32,
     max_step: u32,
+    /// Frames a patch that left the view keeps a fading importance in mode F (`hold_visible`); 0 = off.
+    hold_frames: u32,
 }
 
 /// One frame of one mode. `cpu_ms` is the wall time of the allocator call (the only non-deterministic field); `cache_hit` is the
@@ -2536,16 +2538,20 @@ struct SageFrameMetrics {
 
 /// Replays one camera path (`frames[f]` = the patches of frame f, same quads in the same order every frame) through `mode` and
 /// scores each frame with the measured error tables `tabs[i][level]` (levels above the table end use its last entry). Patches with
-/// importance 0 are invisible: modes B-F give them level 0 and they cost nothing (`quads` counts visible patches only), mode A (the
+/// importance 0 are invisible: modes B-F give them level 0 and they cost nothing (`quads` counts the patches the allocator spent on: the visible ones, plus held ones in mode F with `hold_frames` > 0; error and cache hit are scored on the truly visible ones), mode A (the
 /// original engine model) does not know and spends on them. Deterministic apart from `cpu_ms`. Budgets: `quads <= max(budget,
 /// visible patch count)` (A: all patches). Not wired.
 #[allow(dead_code)]
 fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], cfg: &SageRunConfig) -> Vec<SageFrameMetrics> {
     let mut prev: Vec<u32> = Vec::new();
+    let mut hold = VisibleHold::default();
     let mut out = Vec::with_capacity(frames.len());
     for (f, all) in frames.iter().enumerate() {
-        let live: Vec<usize> = (0..all.len()).filter(|&i| all[i].importance > 0.0).collect();
-        let p: Vec<SagePatch> = live.iter().map(|&i| all[i]).collect();
+        // `vis` = truly visible patches (scored); `live` = patches the allocator spends on (mode F adds held ones)
+        let vis: Vec<usize> = (0..all.len()).filter(|&i| all[i].importance > 0.0).collect();
+        let held: Vec<SagePatch> = if mode == SageMode::Full && cfg.hold_frames > 0 { hold_visible(&mut hold, all, cfg.hold_frames) } else { all.clone() };
+        let live: Vec<usize> = (0..held.len()).filter(|&i| held[i].importance > 0.0).collect();
+        let p: Vec<SagePatch> = live.iter().map(|&i| held[i]).collect();
         let prev_live: Vec<u32> = if prev.len() == all.len() { live.iter().map(|&i| prev[i]).collect() } else { Vec::new() };
         let t0 = std::time::Instant::now();
         let full: Vec<u32> = match mode {
@@ -2576,10 +2582,10 @@ fn run_sage_path(mode: SageMode, frames: &[Vec<SagePatch>], tabs: &[Vec<f32>], c
         };
         let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
         let at = |i: usize, l: u32| tabs.get(i).and_then(|t| t.get(l as usize).or(t.last())).copied().unwrap_or(0.0) as f64;
-        let weighted_error: f64 = live.iter().map(|&i| all[i].importance as f64 * at(i, full[i])).sum();
+        let weighted_error: f64 = vis.iter().map(|&i| all[i].importance as f64 * at(i, full[i])).sum();
         let (pop, cache_hit) = if prev.len() == full.len() {
-            let hits = live.iter().filter(|&&i| prev[i] == full[i]).count();
-            (pop_score(&prev, &full, &vec![1.0; full.len()]), if live.is_empty() { 1.0 } else { hits as f32 / live.len() as f32 })
+            let hits = vis.iter().filter(|&&i| prev[i] == full[i]).count();
+            (pop_score(&prev, &full, &vec![1.0; full.len()]), if vis.is_empty() { 1.0 } else { hits as f32 / vis.len() as f32 })
         } else {
             (0.0, 1.0)
         };
@@ -9809,9 +9815,53 @@ mod sage_modes_tests {
     }
 
     #[test]
+    fn hold_changes_only_mode_f_and_table_is_printed() {
+        eprintln!("cage mode hold | mean quads | sum true weighted err | sum pop | mean cache hit (budget 5000)");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let tabs: Vec<Vec<f32>> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), 5)
+                })
+                .collect();
+            let frames: Vec<Vec<SagePatch>> = (0..12)
+                .map(|k| {
+                    let a = k as f32 * 0.09;
+                    cage_patches(&m, &infos, Vec3::new(3.0 * a.cos() + 3.0 * a.sin(), 2.0, -3.0 * a.sin() + 3.0 * a.cos()), 1.0, 1080.0)
+                })
+                .collect();
+            let base = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
+            for mode in SageMode::ALL {
+                let (r0, r4) = (run_sage_path(mode, &frames, &tabs, &base), run_sage_path(mode, &frames, &tabs, &SageRunConfig { hold_frames: 4, ..base }));
+                if mode != SageMode::Full {
+                    for (a, b) in r0.iter().zip(&r4) {
+                        assert_eq!((a.quads, a.weighted_error, a.pop, a.cache_hit), (b.quads, b.weighted_error, b.pop, b.cache_hit), "{mode:?} must ignore hold_frames");
+                    }
+                } else {
+                    for (h, r) in [(0, &r0), (4, &r4)] {
+                        let n = r.len() as f64;
+                        eprintln!(
+                            "{name} F {h} | {:.0} | {:.3} | {:.0} | {:.3}",
+                            r.iter().map(|x| x.quads).sum::<f64>() / n,
+                            r.iter().map(|x| x.weighted_error).sum::<f64>(),
+                            r.iter().map(|x| x.pop as f64).sum::<f64>(),
+                            r.iter().map(|x| x.cache_hit as f64).sum::<f64>() / n
+                        );
+                        assert!(r.iter().all(|x| x.quads <= base.budget.max(frames[0].len() as f64)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn same_path_same_rows_budget_held_and_table_printed() {
         eprintln!("cage mode | mean quads | sum weighted err | sum pop | mean cache hit | mean cpu ms (budget 5000, 12 frames orbit)");
-        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1 };
+        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
         for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
             let m = cage(8, bump);
             let infos = mesh_self_infos(&m);
@@ -9995,7 +10045,7 @@ mod visible_hold_tests {
     #[test]
     fn hysteresis_lowers_pop_on_both_cages() {
         eprintln!("cage hold | mean quads | sum weighted err (held patches count) | sum pop (mode C, budget 5000)");
-        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1 };
+        let cfg = SageRunConfig { budget: 5_000.0, decay: 0.9, floor_frac: 0.4, px_per_unit: 400.0, min_px: 0.05, max_step: 1, hold_frames: 0 };
         for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
             let m = cage(8, bump);
             let infos = mesh_self_infos(&m);
