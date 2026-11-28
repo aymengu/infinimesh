@@ -9251,3 +9251,73 @@ mod decay_allocator_tests {
         assert!(deep(&slow) <= deep(&fast), "{} {}", deep(&slow), deep(&fast));
     }
 }
+
+#[cfg(test)]
+mod sage_measured_score_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    const ML: u32 = 5; // deepest measured level; deeper levels are scored at the level-5 error
+
+    /// Greedy allocator that reads the measured error table directly (upper bound for any decay model).
+    fn oracle_levels(w: &[f32], tab: &[Vec<f32>], budget: f64) -> Vec<u32> {
+        let mut lv = vec![0u32; w.len()];
+        let mut used = w.len() as f64;
+        let mut heap = std::collections::BinaryHeap::new();
+        let push = |h: &mut std::collections::BinaryHeap<RefineStep>, i: usize, l: u32| {
+            if l < ML {
+                let u = w[i] as f64 * (tab[i][l as usize] - tab[i][l as usize + 1]) as f64 / (level_quads(l + 1) - level_quads(l));
+                if u > 0.0 {
+                    h.push(RefineStep { utility: u, idx: i, level: l });
+                }
+            }
+        };
+        for i in 0..w.len() {
+            push(&mut heap, i, 0);
+        }
+        while let Some(s) = heap.pop() {
+            let extra = level_quads(s.level + 1) - level_quads(s.level);
+            if used + extra <= budget {
+                used += extra;
+                lv[s.idx] = s.level + 1;
+                push(&mut heap, s.idx, s.level + 1);
+            }
+        }
+        lv
+    }
+
+    #[test]
+    fn measured_error_comparison_on_two_real_cages() {
+        eprintln!("cage eye budget | measured err: model0.5 fitted oracle distLOD | quads: model fitted oracle dist | fitted decay");
+        let eyes = [Vec3::new(0.0, 0.0, 4.0), Vec3::new(3.0, 2.0, 3.0), Vec3::new(0.5, -0.5, 1.8)];
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = cage(8, bump);
+            let infos = mesh_self_infos(&m);
+            let tabs: Vec<Vec<f32>> = m
+                .quads
+                .iter()
+                .map(|q| {
+                    let (p, n) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                    measured_level_errors(&p, &n, &quad_reference(bump, &p), ML)
+                })
+                .collect();
+            let fitted = tabs.iter().map(|t| fit_error_decay(t)).sum::<f32>() / tabs.len() as f32;
+            for (k, &eye) in eyes.iter().enumerate() {
+                let all = cage_patches(&m, &infos, eye, 1.0, 1080.0);
+                let live: Vec<usize> = (0..all.len()).filter(|&i| all[i].importance > 0.0).collect();
+                let p: Vec<SagePatch> = live.iter().map(|&i| all[i]).collect();
+                let tab: Vec<Vec<f32>> = live.iter().map(|&i| tabs[i].clone()).collect();
+                let w: Vec<f32> = p.iter().map(|x| x.importance).collect();
+                let score = |lv: &[u32]| -> f64 { (0..lv.len()).map(|i| w[i] as f64 * tab[i][lv[i].min(ML) as usize] as f64).sum() };
+                for budget in [1_000.0, 5_000.0, 30_000.0] {
+                    let lv = [allocate_levels(&p, budget), allocate_levels_decay(&p, budget, fitted), oracle_levels(&w, &tab, budget), distance_lod_levels(&p, budget)];
+                    let e: Vec<f64> = lv.iter().map(|l| score(l)).collect();
+                    let q: Vec<f64> = lv.iter().map(|l| levels_quads(l)).collect();
+                    eprintln!("{name} {k} {budget} | {:.4} {:.4} {:.4} {:.4} | {} {} {} {} | {fitted:.2}", e[0], e[1], e[2], e[3], q[0], q[1], q[2], q[3]);
+                    assert!(q.iter().all(|&x| x <= budget));
+                    assert!(e[2] <= e[0] + 1e-9 && e[2] <= e[1] + 1e-9 && e[2] <= e[3] + 1e-9, "oracle must be best");
+                }
+            }
+        }
+    }
+}
