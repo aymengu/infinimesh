@@ -4243,6 +4243,7 @@ impl State {
                     ("Frustum", st[STAT_BASE] as u64, 0x5b6472),
                     ("Normal cone", st[STAT_BASE + 1] as u64, 0x5b6472),
                     ("Occlusion · drawn", st[STAT_BASE + 2] as u64, accent),
+                    ("Dropped (list full)", st[STAT_BASE + 3] as u64, 0xd9534f),
                 ];
                 for (l, n, col) in rows.iter() {
                     ui.textc(ix, y + 7.0, 12.0, l, txt);

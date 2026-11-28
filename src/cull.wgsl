@@ -39,7 +39,7 @@ fn reset(@builtin(local_invocation_index) i: u32) {
   if (i < NL) {
     atomicStore(&args[i * 5u + 1u], 0u);
   }
-  if (i < 3u) {
+  if (i < 4u) {
     atomicStore(&args[STAT + i], 0u);
   }
 }
@@ -201,6 +201,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = atomicAdd(&args[lvl * 5u + 1u], 1u);
     if (slot >= cap) {
       atomicSub(&args[lvl * 5u + 1u], 1u);
+      atomicAdd(&args[STAT + 3u], 1u);
     } else {
       lists[lvl * cap + slot] = vec4<u32>(pid | (((txh >> 5u) | ((tyh >> 5u) << 3u)) << 26u), e0 | (e1 << 4u) | (e2 << 8u) | (e3 << 12u) | (d << 16u) | ((txh & 31u) << 22u) | ((tyh & 31u) << 27u), txl, tyl);
       atomicAdd(&args[STAT + 2u], 1u);
