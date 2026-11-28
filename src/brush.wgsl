@@ -117,13 +117,27 @@ fn brush(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) 
   var avg = 0.0;
   var sm = 0.0;
   if (mode == 3u) {
+    // Border texels are shared with the neighbouring patch: smooth them only along the edge
+    // (never across it), and leave corners alone, so both tiles compute the same world value.
+    let on_x = tx == 0u || tx == d;
+    let on_y = ty == 0u || ty == d;
     let xl = select(tx - 1u, 0u, tx == 0u);
     let xr = min(tx + 1u, d);
     let yu = select(ty - 1u, 0u, ty == 0u);
     let yd = min(ty + 1u, d);
     let tb = tile * stride;
-    avg = (rd_h(tb + ty * s + xl) + rd_h(tb + ty * s + xr) + rd_h(tb + yu * s + tx) + rd_h(tb + yd * s + tx)) * 0.25;
-    sm = clamp(abs(b.p.x) / max(b.pos.w * 0.8, 1e-30) * 12.0 * f, 0.0, 1.0);
+    if (on_x && on_y) {
+      avg = cur0;
+    } else if (on_y) {
+      avg = (rd_h(tb + ty * s + xl) + rd_h(tb + ty * s + xr)) * 0.5;
+    } else if (on_x) {
+      avg = (rd_h(tb + yu * s + tx) + rd_h(tb + yd * s + tx)) * 0.5;
+    } else {
+      avg = (rd_h(tb + ty * s + xl) + rd_h(tb + ty * s + xr) + rd_h(tb + yu * s + tx) + rd_h(tb + yd * s + tx)) * 0.25;
+    }
+    if (!(on_x && on_y)) {
+      sm = clamp(abs(b.p.x) / max(b.pos.w * 0.8, 1e-30) * 12.0 * f, 0.0, 1.0);
+    }
   }
   loop {
     let old = atomicLoad(&disp[wi]);
