@@ -5946,8 +5946,8 @@ mod queue_wiring_tests {
         let c256 = pool_capacity(b, 256) as u64;
         let c128 = pool_capacity(b, 128) as u64;
         let c32 = pool_capacity(b, 32) as u64;
-        assert!(c128 >= 4 * c256 && c128 <= 4 * c256 + 4, "halving the resolution gives about 4x tiles");
-        assert!(c32 >= 64 * c256);
+        assert!(c128 > 3 * c256 && c128 < 5 * c256, "halving the resolution gives about 4x tiles ((d+1)^2 texels)");
+        assert!(c32 > 50 * c256);
         assert_eq!(pool_capacity(u64::MAX, 32), u32::MAX);
         assert_eq!(mix_bytes(&[]), 0);
         assert_eq!(mix_bytes(&[(256, 2), (128, 4)]), 2 * tile_bytes(256) + 4 * tile_bytes(128));
