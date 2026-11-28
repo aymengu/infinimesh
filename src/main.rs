@@ -1713,6 +1713,39 @@ fn resample_double(src: &[f32], r: usize) -> Vec<f32> {
     out
 }
 
+/// LRU model for the displacement pool (not wired): tiles carry the frame they were last used and a pin flag
+/// (tiles referenced by undo slots or under the brush). `evict_candidates` returns the oldest unpinned tiles first.
+#[allow(dead_code)]
+#[derive(Default)]
+struct TileLru {
+    tiles: std::collections::HashMap<u32, (u64, bool)>,
+}
+
+#[allow(dead_code)]
+impl TileLru {
+    fn touch(&mut self, tile: u32, frame: u64) {
+        let e = self.tiles.entry(tile).or_insert((frame, false));
+        e.0 = e.0.max(frame);
+    }
+
+    fn set_pinned(&mut self, tile: u32, pinned: bool) {
+        if let Some(e) = self.tiles.get_mut(&tile) {
+            e.1 = pinned;
+        }
+    }
+
+    fn remove(&mut self, tile: u32) {
+        self.tiles.remove(&tile);
+    }
+
+    /// Up to `n` unpinned tiles, oldest first; ties break by lower tile index so the result is deterministic.
+    fn evict_candidates(&self, n: usize) -> Vec<u32> {
+        let mut v: Vec<(u64, u32)> = self.tiles.iter().filter(|(_, e)| !e.1).map(|(&t, e)| (e.0, t)).collect();
+        v.sort_unstable();
+        v.into_iter().take(n).map(|(_, t)| t).collect()
+    }
+}
+
 /// Sparse displacement page-table entry (not wired yet): tile slot in bits 0..24, resolution level in bits 24..27
 /// (texels per side = 32 << level, level 3 = today's 256), flags in bits 27..32. `NO_TILE` (all ones) means no tile,
 /// so the largest valid slot is `PAGE_SLOT_MAX` (0xFFFFFE) and the all-ones word can never be a real entry.
@@ -6000,6 +6033,28 @@ mod queue_wiring_tests {
             assert_eq!(o[2 * k], src[k], "top border");
             assert_eq!(o[2 * r * m + 2 * k], src[r * n + k], "bottom border");
         }
+    }
+
+    #[test]
+    fn tile_lru_orders_by_age_and_respects_pins() {
+        let mut l = TileLru::default();
+        assert!(l.evict_candidates(4).is_empty());
+        l.touch(7, 10);
+        l.touch(3, 5);
+        l.touch(9, 5);
+        assert_eq!(l.evict_candidates(2), vec![3, 9], "oldest first, ties by index");
+        l.touch(3, 20);
+        assert_eq!(l.evict_candidates(3), vec![9, 7, 3], "touch refreshes");
+        l.touch(3, 1);
+        assert_eq!(l.evict_candidates(3), vec![9, 7, 3], "touch never makes a tile older");
+        l.set_pinned(9, true);
+        assert_eq!(l.evict_candidates(3), vec![7, 3], "pinned tiles are never candidates");
+        l.set_pinned(7, true);
+        l.set_pinned(3, true);
+        assert!(l.evict_candidates(3).is_empty());
+        l.set_pinned(9, false);
+        l.remove(9);
+        assert!(l.evict_candidates(3).is_empty());
     }
 
     #[test]
