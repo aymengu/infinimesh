@@ -1780,6 +1780,26 @@ fn patch_geom_error(p: &[Vec3; 4], n: &[Vec3; 4], blend: f32, grid: usize, refer
     )
 }
 
+/// Blend factor candidates for `best_blend`; 0.75 (the shader's current value) is the tie winner.
+#[allow(dead_code)]
+const BLEND_CANDIDATES: [f32; 5] = [0.75, 0.0, 0.25, 0.5, 1.0];
+
+/// Blend factor in `BLEND_CANDIDATES` with the smallest max error from `patch_geom_error`; a candidate must be better by more
+/// than 1e-6 to displace an earlier one, so ties keep 0.75. Pure helper for the limit-surface work, not wired.
+#[allow(dead_code)]
+fn best_blend(p: &[Vec3; 4], n: &[Vec3; 4], grid: usize, reference: &dyn Fn((f32, f32)) -> Vec3) -> f32 {
+    let mut best = BLEND_CANDIDATES[0];
+    let mut best_e = patch_geom_error(p, n, best, grid, reference).0;
+    for &b in &BLEND_CANDIDATES[1..] {
+        let e = patch_geom_error(p, n, b, grid, reference).0;
+        if e < best_e - 1e-6 {
+            best = b;
+            best_e = e;
+        }
+    }
+    best
+}
+
 /// CPU mirror of the `lists` entry packed in cull.wgsl and decoded in shader.wgsl (see docs/ARCHITECTURE.md).
 /// Tile coordinates are 64-bit integers split into low/high u32; the high parts hold at most 8 bits here.
 #[allow(dead_code)]
@@ -7090,5 +7110,36 @@ mod patch_geom_error_tests {
         assert!(mx.is_finite() && rms.is_finite());
         let nan = patch_geom_error(&p, &n, 0.75, 4, &|_| Vec3::NAN);
         assert_eq!(nan, (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod best_blend_tests {
+    use super::*;
+
+    #[test]
+    fn flat_patch_keeps_the_current_blend() {
+        let p = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let n = [Vec3::Z; 4];
+        let bil = |uv: (f32, f32)| Vec3::new(uv.0, uv.1, 0.0);
+        assert_eq!(best_blend(&p, &n, 8, &bil), 0.75);
+    }
+
+    #[test]
+    fn sphere_patch_is_never_worse_than_the_default() {
+        let pt = |u: f32, v: f32| Vec3::new(0.3 + 0.8 * u, -0.4 + 0.8 * v, 1.0).normalize();
+        let c = [pt(0.0, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)];
+        let r = |uv: (f32, f32)| pt(uv.0, uv.1);
+        let b = best_blend(&c, &c, 8, &r);
+        assert!(BLEND_CANDIDATES.contains(&b));
+        let e_b = patch_geom_error(&c, &c, b, 8, &r).0;
+        let e_d = patch_geom_error(&c, &c, 0.75, 8, &r).0;
+        assert!(e_b <= e_d, "{e_b} {e_d}");
+    }
+
+    #[test]
+    fn degenerate_input_returns_default() {
+        let z = [Vec3::ZERO; 4];
+        assert_eq!(best_blend(&z, &z, 4, &|_| Vec3::NAN), 0.75);
     }
 }
