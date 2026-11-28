@@ -10104,6 +10104,46 @@ mod limit_blend_tests {
             assert!(best_sum <= sums[0] + 1e-9, "per-patch best cannot be worse than fixed 0.75");
         }
     }
+
+    /// Mean angle (degrees) between the finite-difference surface normal of `f` and of the limit reference, on a 5x5 interior lattice.
+    fn mean_normal_angle(f: &dyn Fn((f32, f32)) -> Vec3, r: &dyn Fn((f32, f32)) -> Vec3) -> f32 {
+        let nrm = |g: &dyn Fn((f32, f32)) -> Vec3, u: f32, v: f32| -> Vec3 {
+            let h = 0.02;
+            (g((u + h, v)) - g((u - h, v))).cross(g((u, v + h)) - g((u, v - h))).normalize_or_zero()
+        };
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        for i in 1..=5 {
+            for j in 1..=5 {
+                let (u, v) = (i as f32 / 6.0, j as f32 / 6.0);
+                let (a, b) = (nrm(f, u, v), nrm(r, u, v));
+                if a != Vec3::ZERO && b != Vec3::ZERO {
+                    sum += a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
+                    n += 1;
+                }
+            }
+        }
+        sum / n.max(1) as f32
+    }
+
+    #[test]
+    fn limit_blend_normal() {
+        eprintln!("mesh | mean normal angle to the limit surface (deg) at blend 0.75 / 0.25");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            let m = refine_mesh_to(weld_by_position(&cage(4, bump), 1e-4), 1536);
+            let (mut a75, mut a25, mut n) = (0.0f32, 0.0f32, 0u32);
+            for qi in (0..m.quads.len()).step_by(100) {
+                let q = m.quads[qi];
+                let (p, nr) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+                let reference = limit_patch_reference(&m, qi, 2);
+                a75 += mean_normal_angle(&|uv| eval_pos_blend_cpu(&p, &nr, uv, blend_for(false)), &reference);
+                a25 += mean_normal_angle(&|uv| eval_pos_blend_cpu(&p, &nr, uv, blend_for(true)), &reference);
+                n += 1;
+            }
+            let c = n as f32;
+            eprintln!("{name} | {:.3} / {:.3} ({n} patches)", a75 / c, a25 / c);
+            assert!(n > 5 && (a75 / c).is_finite() && (a25 / c).is_finite());
+        }
+    }
 }
 
 #[cfg(test)]
