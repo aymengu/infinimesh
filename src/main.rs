@@ -2143,6 +2143,8 @@ struct State {
     cs_drain: wgpu::ComputePipeline,
     q_ctl: wgpu::Buffer,
     hz_rej: wgpu::Buffer,
+    lists2_dummy: wgpu::Buffer,
+    args2_dummy: wgpu::Buffer,
     q_disp: wgpu::Buffer,
     q_nodes: [wgpu::Buffer; 2],
     q_cap: u32,
@@ -2342,6 +2344,8 @@ impl State {
                 ent(10, cs, sto(false)),
                 ent(11, cs, sto(false)),
                 ent(12, cs, sto(false)),
+                ent(13, cs, sto(false)),
+                ent(14, cs, sto(false)),
                 ent(
                     7,
                     cs,
@@ -2591,6 +2595,14 @@ impl State {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let [lists2_dummy, args2_dummy] = ["lists2_off", "args2_off"].map(|label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
         let q_disp = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("qdisp"),
             size: 16,
@@ -2693,6 +2705,8 @@ impl State {
             cs_drain,
             q_ctl,
             hz_rej,
+            lists2_dummy,
+            args2_dummy,
             q_disp,
             q_nodes,
             q_cap: 0,
@@ -2881,6 +2895,8 @@ impl State {
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[1].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: self.lists2_dummy.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: self.args2_dummy.as_entire_binding() },
             ],
         }));
         self.cull_bg_b = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2900,6 +2916,8 @@ impl State {
                 wgpu::BindGroupEntry { binding: 10, resource: self.q_nodes[0].as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 11, resource: self.q_ctl.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 12, resource: self.hz_rej.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 13, resource: self.lists2_dummy.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 14, resource: self.args2_dummy.as_entire_binding() },
             ],
         }));
         self.brush_bg = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
