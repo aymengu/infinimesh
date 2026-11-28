@@ -4356,6 +4356,8 @@ impl State {
                     ("Normal cone", st[STAT_BASE + 1] as u64, 0x5b6472),
                     ("Occlusion · drawn", st[STAT_BASE + 2] as u64, accent),
                     ("Dropped (list full)", st[STAT_BASE + 3] as u64, 0xd9534f),
+                    ("DFS stack full", st[STAT_BASE + 4] as u64, 0xd9534f),
+                    ("DFS guard hit", st[STAT_BASE + 5] as u64, 0xd9534f),
                 ];
                 for (l, n, col) in rows.iter() {
                     ui.textc(ix, y + 7.0, 12.0, l, txt);
@@ -5296,7 +5298,7 @@ mod layout_tests {
         assert_eq!(wgsl_const(cull, "NL"), NL, "NL");
         assert_eq!(wgsl_const(cull, "STAT"), STAT_BASE, "STAT");
         assert!(ARGS_U32 >= NL * 5, "args too small for {NL} levels");
-        assert!(ARGS_U32 >= STAT_BASE + 4, "args too small for 4 stat counters");
+        assert!(ARGS_U32 >= STAT_BASE + 6, "args too small for 6 stat counters");
         assert!(STAT_BASE >= NL * 5, "stats overlap draw args");
     }
 }
