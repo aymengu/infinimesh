@@ -9821,6 +9821,63 @@ mod sage_modes_tests {
 }
 
 #[cfg(test)]
+mod limit_floor_tests {
+    use super::sage_real_cage_tests::{cage, quad_reference};
+    use super::*;
+
+    /// (mean level-5 error, fitted decay, mean floor / geom_err) over every `step`-th quad against `reference(quad)`.
+    fn stats(m: &Mesh, step: usize, reference: &dyn Fn(usize, &[Vec3; 4]) -> Box<dyn Fn((f32, f32)) -> Vec3>) -> (f32, f32, f32) {
+        let infos = mesh_self_infos(m);
+        let (mut floor, mut decay, mut ratio, mut n) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+        for qi in (0..m.quads.len()).step_by(step) {
+            let q = m.quads[qi];
+            let (p, nr) = (q.map(|i| m.pos[i as usize]), q.map(|i| m.nrm[i as usize]));
+            let e = measured_level_errors(&p, &nr, &*reference(qi, &p), 5);
+            floor += e[5];
+            decay += fit_error_decay(&e);
+            ratio += e[5] / infos[qi].geom_err.max(1e-9);
+            n += 1;
+        }
+        let c = n.max(1) as f32;
+        (floor / c, decay / c, ratio / c)
+    }
+
+    #[test]
+    fn floor_on_the_limit_surface_vs_the_analytic_proxy() {
+        eprintln!("mesh reference | mean floor(level 5) | fitted decay | mean floor/geom_err");
+        for (name, bump) in [("sphere", 0.0f32), ("bumpy", 0.35)] {
+            // coarse cage: 384 quads, proxy = analytic shape, limit = Catmull-Clark limit of the cage itself
+            let m = cage(8, bump);
+            let proxy = stats(&m, 14, &|_, p| Box::new(quad_reference(bump, p)));
+            let limit = stats(&m, 14, &|qi, _| Box::new(limit_patch_reference(&m, qi, 2)));
+            eprintln!("{name}-coarse proxy | {:.4} | {:.2} | {:.3}", proxy.0, proxy.1, proxy.2);
+            eprintln!("{name}-coarse limit | {:.4} | {:.2} | {:.3}", limit.0, limit.1, limit.2);
+            // engine-like density: a 96-quad cage refined twice (1536 quads), limit of the refined mesh itself
+            let r = refine_mesh_to(weld_by_position(&cage(4, bump), 1e-4), 1536);
+            let rl = stats(&r, 100, &|qi, _| Box::new(limit_patch_reference(&r, qi, 2)));
+            eprintln!("{name}-refined limit | {:.4} | {:.2} | {:.3}", rl.0, rl.1, rl.2);
+            assert!(proxy.0.is_finite() && limit.0.is_finite() && rl.0.is_finite());
+            assert!(limit.0 > 0.0 && rl.0 > 0.0);
+        }
+    }
+
+    #[test]
+    fn reference_converges_with_depth() {
+        let m = cage(4, 0.35);
+        let (a, b) = (limit_patch_reference(&m, 9, 2), limit_patch_reference(&m, 9, 4));
+        let mut worst = 0.0f32;
+        for j in 0..=8 {
+            for i in 0..=8 {
+                let uv = (i as f32 / 8.0, j as f32 / 8.0);
+                worst = worst.max(a(uv).distance(b(uv)));
+            }
+        }
+        eprintln!("limit reference depth 2 vs 4 max gap {worst:.5}");
+        assert!(worst < 0.05, "{worst}");
+    }
+}
+
+#[cfg(test)]
 mod sage_measured_score_tests {
     use super::sage_real_cage_tests::{cage, quad_reference};
     use super::*;
