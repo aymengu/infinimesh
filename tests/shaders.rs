@@ -33,3 +33,13 @@ fn brush_shader_is_valid() {
 fn hiz_shader_is_valid() {
     check("hiz.wgsl", include_str!("../src/hiz.wgsl"));
 }
+
+#[test]
+fn vertex_shader_samples_patch_scale_once() {
+    let src = include_str!("../src/shader.wgsl");
+    let vs = &src[src.find("fn vs(").unwrap()..];
+    let vs = &vs[..vs.find("@fragment").unwrap()];
+    assert_eq!(vs.matches("patch_s(").count(), 1, "vs must compute patch_s once per vertex");
+    assert_eq!(vs.matches("ptable[").count(), 1, "vs must read ptable once per vertex");
+    assert!(!vs.contains("disp_at("), "vs must use the hoisted disp_tile");
+}
