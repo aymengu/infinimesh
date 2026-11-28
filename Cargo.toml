@@ -1,0 +1,22 @@
+[package]
+name = "mega-poly"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wgpu = "=22.1.0"
+winit = "0.30"
+glam = "0.29"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "unwind"
