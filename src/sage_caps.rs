@@ -100,6 +100,53 @@ pub fn make_caps_edge_consistent(caps: &mut [u32], edges: &[(u32, u32)]) -> u32 
         .count() as u32
 }
 
+/// Metrics of one planned frame, plain caps vs caps after `make_caps_edge_consistent`. Effective level of a patch =
+/// `min(allocator level, cap)`; quads and weighted error are computed on those levels.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapsFrameStats {
+    pub quads_plain: f64,
+    pub quads_consistent: f64,
+    pub err_plain: f64,
+    pub err_consistent: f64,
+    pub mismatches_plain: u32,
+    pub mismatches_consistent: u32,
+    pub capped: u32,
+}
+
+/// Edges whose two patches are both capped with different caps.
+#[allow(dead_code)]
+fn count_mismatches(caps: &[u32], edges: &[(u32, u32)]) -> u32 {
+    edges
+        .iter()
+        .filter(|&&(a, b)| {
+            let (ca, cb) = (caps.get(a as usize).copied(), caps.get(b as usize).copied());
+            matches!((ca, cb), (Some(x), Some(y)) if x != caps::CAP_NONE && y != caps::CAP_NONE && x != y)
+        })
+        .count() as u32
+}
+
+/// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
+/// as `prev`). Deterministic; no GPU.
+#[allow(dead_code)]
+pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges: &[(u32, u32)]) -> (CapsFrameStats, Vec<u32>) {
+    let (levels, plain) = plan_caps(patches, prev, budget, 1);
+    let mut cons = plain.clone();
+    make_caps_edge_consistent(&mut cons, edges);
+    let eff = |caps: &[u32]| -> Vec<u32> { levels.iter().zip(caps).map(|(&l, &c)| l.min(c)).collect() };
+    let (ep, ec) = (eff(&plain), eff(&cons));
+    let stats = CapsFrameStats {
+        quads_plain: levels_quads(&ep),
+        quads_consistent: levels_quads(&ec),
+        err_plain: weighted_error(patches, &ep),
+        err_consistent: weighted_error(patches, &ec),
+        mismatches_plain: count_mismatches(&plain, edges),
+        mismatches_consistent: count_mismatches(&cons, edges),
+        capped: plain.iter().filter(|&&c| c != caps::CAP_NONE).count() as u32,
+    };
+    (stats, levels)
+}
+
 impl State {
     /// Called once per frame before the uniforms are written. Costs nothing while the path is off and was never on.
     pub(crate) fn update_sage_caps(&mut self, eye: Vec3, viewport_h: f32) {
@@ -238,6 +285,22 @@ mod tests {
         assert_eq!(hud_with_mismatches("x".into(), true, 10, 2), "x, edge mismatches 2");
         assert_eq!(hud_with_mismatches("x".into(), false, 10, 2), "x");
         assert_eq!(hud_with_mismatches("x".into(), true, SAGE_CAPS_MAX_PATCHES + 1, 2), "x");
+    }
+
+    #[test]
+    fn caps_frame_stats_consistent_never_costs_more_quads() {
+        let cube = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let edges = shared_edges(&cube);
+        let ps: Vec<SagePatch> = (0..6).map(|i| patch(0.1 + 0.15 * i as f32, 0.2 + i as f32)).collect();
+        let (a, la) = caps_frame_stats(&ps, &[], 5_000.0, &edges);
+        let (b, lb) = caps_frame_stats(&ps, &[], 5_000.0, &edges);
+        assert_eq!((a, &la), (b, &lb));
+        assert!(a.quads_consistent <= a.quads_plain + 1e-9);
+        assert_eq!(a.mismatches_consistent, 0);
+        assert!(a.err_consistent + 1e-12 >= a.err_plain);
+        assert_eq!(a.capped, 6);
+        let (c, _) = caps_frame_stats(&ps, &la, 5_000.0, &edges);
+        assert_eq!(c.mismatches_consistent, 0);
     }
 
     #[test]
