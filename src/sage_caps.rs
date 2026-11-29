@@ -378,6 +378,13 @@ pub fn cap_cache_stats(prev: &[u32], now: &[u32]) -> CapCacheStats {
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
 pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges: &[(u32, u32)], wanted: &[u32]) -> (CapsFrameStats, Vec<u32>) {
+    let (st, levels, _) = caps_frame_stats_full(patches, prev, budget, edges, wanted);
+    (st, levels)
+}
+
+/// `caps_frame_stats` that also returns the plain cap words of the frame (before any edge pass), e.g. to feed `cap_cache_stats`.
+#[allow(dead_code)]
+pub fn caps_frame_stats_full(patches: &[SagePatch], prev: &[u32], budget: f64, edges: &[(u32, u32)], wanted: &[u32]) -> (CapsFrameStats, Vec<u32>, Vec<u32>) {
     let (levels, plain) = plan_caps(patches, prev, budget, 1);
     let mut cons = plain.clone();
     make_caps_edge_consistent(&mut cons, edges);
@@ -403,7 +410,7 @@ pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges:
         err_raised: weighted_error(patches, &er),
         mismatches_raised,
     };
-    (stats, levels)
+    (stats, levels, plain)
 }
 
 impl State {
