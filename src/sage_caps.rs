@@ -43,6 +43,22 @@ pub fn caps_to_write(enabled: bool, patch_count: usize, planned: Option<&[u32]>)
     }
 }
 
+/// One `(patch a, patch b)` pair (a < b) per undirected vertex-index edge shared by exactly two quads, sorted. Boundary edges
+/// (one quad) and non-manifold edges (three or more quads) are skipped. Pure.
+#[allow(dead_code)]
+pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
+    let mut map: std::collections::BTreeMap<(u32, u32), Vec<u32>> = std::collections::BTreeMap::new();
+    for (qi, q) in quads.iter().enumerate() {
+        for k in 0..4 {
+            let (a, b) = (q[k], q[(k + 1) % 4]);
+            map.entry((a.min(b), a.max(b))).or_default().push(qi as u32);
+        }
+    }
+    let mut out: Vec<(u32, u32)> = map.values().filter(|v| v.len() == 2 && v[0] != v[1]).map(|v| (v[0].min(v[1]), v[0].max(v[1]))).collect();
+    out.sort_unstable();
+    out
+}
+
 impl State {
     /// Called once per frame before the uniforms are written. Costs nothing while the path is off and was never on.
     pub(crate) fn update_sage_caps(&mut self, eye: Vec3, viewport_h: f32) {
@@ -129,6 +145,18 @@ mod tests {
         }
         let big = vec![3u32; SAGE_CAPS_MAX_PATCHES + 1];
         assert!(caps_to_write(true, big.len(), Some(&big)).iter().all(|&c| c == caps::CAP_NONE));
+    }
+
+    #[test]
+    fn shared_edges_cube_single_quad_and_fan() {
+        let cube = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let e = shared_edges(&cube);
+        assert_eq!(e.len(), 12);
+        assert_eq!(e, shared_edges(&cube));
+        assert!(e.windows(2).all(|w| w[0] < w[1]));
+        assert!(shared_edges(&[[0, 1, 2, 3]]).is_empty());
+        // three quads on edge (0,1): that edge is skipped, no other edge is shared
+        assert!(shared_edges(&[[0, 1, 2, 3], [1, 0, 4, 5], [0, 1, 6, 7]]).is_empty());
     }
 
     #[test]
