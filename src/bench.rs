@@ -265,7 +265,7 @@ pub fn run_bench_full(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
 /// column is deterministic.
 /// Pixel size one edge level stands for in the caps bench (renderer default `target_px` 3 at `lod_scale` 1).
 pub const CAPS_LOD_PX: f32 = 3.0;
-pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms,quads_aware,err_aware,mismatch_aware\n";
+pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms,quads_aware,err_aware,mismatch_aware,quads_raised,err_raised,mismatch_raised\n";
 
 /// Caps-path bench: the same camera path and patch frames as `run_bench_full`, but each frame is planned as the caps path does
 /// (`caps_frame_stats`, previous levels carried over, `max_step` 1) and plain caps are compared with edge-consistent caps.
@@ -296,7 +296,7 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         prev = levels;
         out.push_str(&format!(
-            "{f},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{f},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             cell(st.quads_plain, 0),
             cell(st.quads_consistent, 0),
             cell(st.err_plain, 4),
@@ -307,7 +307,10 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
             cell(ms, 3),
             cell(st.quads_aware, 0),
             cell(st.err_aware, 4),
-            st.mismatches_aware
+            st.mismatches_aware,
+            cell(st.quads_raised, 0),
+            cell(st.err_raised, 4),
+            st.mismatches_raised
         ));
     }
     out
@@ -550,11 +553,12 @@ mod tests {
         for l in a.lines().skip(1) {
             let c: Vec<&str> = l.split(',').collect();
             assert_eq!(c.len(), CAPS_HEADER.trim_end().split(',').count());
-            assert_eq!(c.len(), 12);
+            assert_eq!(c.len(), 15);
             assert_eq!(c[6], "0", "no mismatches after the pass: {l}");
             assert_eq!(c[11], "0", "no effective mismatches after the aware pass: {l}");
             let (qa, qc): (f64, f64) = (c[9].parse().unwrap(), c[2].parse().unwrap());
             assert!(qa >= qc, "aware never has fewer quads than consistent: {l}");
+            assert_eq!(c[14], "0", "no effective mismatches after the raise: {l}");
         }
         assert_eq!(run_caps_bench(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, 4, 16.0, 2.5), CAPS_HEADER);
         assert!(matches!(parse_bench_args(&["x".into(), "--bench".into(), "m".into(), "--caps".into()]), Some(Ok(BenchArgs { caps: true, .. }))));
@@ -570,6 +574,9 @@ mod tests {
             let (qa, qc, qp): (f64, f64, f64) = (c[9].parse().unwrap(), c[2].parse().unwrap(), c[1].parse().unwrap());
             assert!(qa >= qc && qa <= qp, "plain {qp} aware {qa} consistent {qc}");
             assert_eq!(c[11], "0");
+            let (ea, er, qr): (f64, f64, f64) = (c[10].parse().unwrap(), c[13].parse().unwrap(), c[12].parse().unwrap());
+            assert!(er <= ea + 1e-3 && qr >= qa && qr <= 16.0 * m.quads.len() as f64, "err aware {ea} raised {er} quads {qr}");
+            assert_eq!(c[14], "0");
         }
     }
 

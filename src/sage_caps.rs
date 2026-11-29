@@ -168,6 +168,10 @@ pub struct CapsFrameStats {
     pub err_aware: f64,
     /// Effective mismatches (`count_effective_mismatches`) left after the aware pass.
     pub mismatches_aware: u32,
+    /// After `raise_plateaus` on the aware result (leftover budget spent on whole plateaus).
+    pub quads_raised: f64,
+    pub err_raised: f64,
+    pub mismatches_raised: u32,
 }
 
 /// Edges whose two patches are both capped with different caps.
@@ -335,8 +339,11 @@ pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges:
     make_caps_edge_consistent(&mut cons, edges);
     let mut aware = plain.clone();
     let mismatches_aware = make_caps_edge_aware(&mut aware, edges, wanted);
+    let mut raised = aware.clone();
+    raise_plateaus(&mut raised, &levels, patches, edges, wanted, budget, 20 * levels.len() as u32 + 20);
+    let mismatches_raised = count_effective_mismatches(&raised, edges, wanted);
     let eff = |caps: &[u32]| -> Vec<u32> { levels.iter().zip(caps).map(|(&l, &c)| l.min(c)).collect() };
-    let (ep, ec, ea) = (eff(&plain), eff(&cons), eff(&aware));
+    let (ep, ec, ea, er) = (eff(&plain), eff(&cons), eff(&aware), eff(&raised));
     let stats = CapsFrameStats {
         quads_plain: levels_quads(&ep),
         quads_consistent: levels_quads(&ec),
@@ -348,6 +355,9 @@ pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges:
         quads_aware: levels_quads(&ea),
         err_aware: weighted_error(patches, &ea),
         mismatches_aware,
+        quads_raised: levels_quads(&er),
+        err_raised: weighted_error(patches, &er),
+        mismatches_raised,
     };
     (stats, levels)
 }
@@ -506,6 +516,9 @@ mod tests {
         assert_eq!(a.mismatches_aware, 0);
         assert!(a.quads_aware + 1e-9 >= a.quads_consistent && a.quads_aware <= a.quads_plain + 1e-9);
         assert!(a.err_aware <= a.err_consistent + 1e-9);
+        assert_eq!(a.mismatches_raised, 0);
+        assert!(a.err_raised <= a.err_aware + 1e-9);
+        assert!(a.quads_raised >= a.quads_aware - 1e-9 && a.quads_raised <= a.quads_plain.max(5_000.0) + 1e-9);
         assert!(a.err_consistent + 1e-12 >= a.err_plain);
         assert_eq!(a.capped, 6);
         let (c, _) = caps_frame_stats(&ps, &la, 5_000.0, &edges, &wanted);
