@@ -1,8 +1,8 @@
 //! SAGE caps path (key Y, default off). Each frame, for small meshes only, the CPU plans per-patch level caps from the cage
 //! (`cage_patches_look` -> `allocate_levels_stable` -> `caps_from_levels`) and writes them into the cull `caps` buffer.
 //! Off, over `SAGE_CAPS_MAX_PATCHES`, or an empty mesh: the buffer holds `CAP_NONE` everywhere (original cull, unchanged).
-//! KNOWN LIMIT: neighbouring patches with different caps compute different edge levels for their shared edge, so cracks are
-//! possible where the wanted level exceeds the lower cap. This is why the path is experimental and off by default.
+//! Neighbouring capped patches are made edge-consistent (`make_caps_edge_consistent`, caps only go down). Remaining limit: a
+//! capped patch next to an uncapped (hidden) one can still differ on the shared edge. Experimental, off by default.
 use super::*;
 
 /// Per-frame state of the caps path.
@@ -12,6 +12,8 @@ pub struct CapsState {
     prev: Vec<u32>,
     last: Vec<u32>,
     written: bool,
+    edges: Vec<(u32, u32)>,
+    mismatches: u32,
 }
 
 impl CapsState {
@@ -22,7 +24,16 @@ impl CapsState {
 
     /// HUD line of the caps path.
     pub fn hud(&self, enabled: bool, patch_count: usize) -> String {
-        sage_caps_hud_line(enabled, &self.last, patch_count)
+        hud_with_mismatches(sage_caps_hud_line(enabled, &self.last, patch_count), enabled, patch_count, self.mismatches)
+    }
+}
+
+/// Appends the edge-mismatch count to the caps HUD line while the path is active (`enabled`, within the patch limit).
+pub fn hud_with_mismatches(base: String, enabled: bool, patch_count: usize, mismatches: u32) -> String {
+    if enabled && patch_count > 0 && patch_count <= SAGE_CAPS_MAX_PATCHES {
+        format!("{base}, edge mismatches {mismatches}")
+    } else {
+        base
     }
 }
 
@@ -45,7 +56,6 @@ pub fn caps_to_write(enabled: bool, patch_count: usize, planned: Option<&[u32]>)
 
 /// One `(patch a, patch b)` pair (a < b) per undirected vertex-index edge shared by exactly two quads, sorted. Boundary edges
 /// (one quad) and non-manifold edges (three or more quads) are skipped. Pure.
-#[allow(dead_code)]
 pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
     let mut map: std::collections::BTreeMap<(u32, u32), Vec<u32>> = std::collections::BTreeMap::new();
     for (qi, q) in quads.iter().enumerate() {
@@ -65,7 +75,6 @@ pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
 /// `CAP_NONE` words are never touched (a capped patch next to an uncapped one is NOT made consistent: the uncapped patch is not
 /// visible to the allocator). Edge pairs with an out-of-range index are ignored. Returns the number of edges still mismatched.
 /// Conservative: it equalises every capped connected region to its lowest cap. Pure, deterministic.
-#[allow(dead_code)]
 pub fn make_caps_edge_consistent(caps: &mut [u32], edges: &[(u32, u32)]) -> u32 {
     let n = caps.len();
     let ok = |a: u32, b: u32| (a as usize) < n && (b as usize) < n && a != b;
@@ -100,21 +109,24 @@ impl State {
             if self.sage_caps_st.written {
                 let off = caps_to_write(false, pc, None);
                 self.queue.write_buffer(&self.mesh.caps, 0, bytemuck::cast_slice(&off));
-                let keep_cage = self.sage_caps_st.cage.take();
-                self.sage_caps_st = CapsState { cage: keep_cage, ..CapsState::default() };
+                let keep = (self.sage_caps_st.cage.take(), std::mem::take(&mut self.sage_caps_st.edges));
+                self.sage_caps_st = CapsState { cage: keep.0, edges: keep.1, ..CapsState::default() };
             }
             return;
         }
         if self.sage_caps_st.cage.is_none() {
             let m = Mesh { pos: self.mesh.cpu_pos.clone(), nrm: self.mesh.cpu_nrm.clone(), quads: self.mesh.cpu_quads.clone() };
             let infos = mesh_self_infos(&m);
+            self.sage_caps_st.edges = shared_edges(&m.quads);
             self.sage_caps_st.cage = Some((m, infos));
         }
         let patches = match &self.sage_caps_st.cage {
             Some((m, infos)) => cage_patches_look(m, infos, eye, self.cam.target, FOV_Y, viewport_h),
             None => return,
         };
-        let (levels, caps) = plan_caps(&patches, &self.sage_caps_st.prev, QUAD_BUDGET, 1);
+        let (levels, mut caps) = plan_caps(&patches, &self.sage_caps_st.prev, QUAD_BUDGET, 1);
+        // caps only go down here, so the budget still holds; shared edges then get equal edge levels
+        self.sage_caps_st.mismatches = make_caps_edge_consistent(&mut caps, &self.sage_caps_st.edges);
         let words = caps_to_write(true, pc, Some(&caps));
         self.queue.write_buffer(&self.mesh.caps, 0, bytemuck::cast_slice(&words));
         self.sage_caps_st.prev = levels;
@@ -219,6 +231,13 @@ mod tests {
         let mut chain = vec![9, 8, 7, 6, 5, 4];
         assert_eq!(make_caps_edge_consistent(&mut chain, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]), 0);
         assert_eq!(chain, vec![4; 6]);
+    }
+
+    #[test]
+    fn hud_mismatch_suffix_only_when_active() {
+        assert_eq!(hud_with_mismatches("x".into(), true, 10, 2), "x, edge mismatches 2");
+        assert_eq!(hud_with_mismatches("x".into(), false, 10, 2), "x");
+        assert_eq!(hud_with_mismatches("x".into(), true, SAGE_CAPS_MAX_PATCHES + 1, 2), "x");
     }
 
     #[test]
