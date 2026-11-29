@@ -14,6 +14,8 @@ pub struct CapsState {
     written: bool,
     edges: Vec<(u32, u32)>,
     mismatches: u32,
+    /// Cap words vs the previous frame's; None on the first frame after (re)start.
+    cache: Option<CapCacheStats>,
 }
 
 impl CapsState {
@@ -24,7 +26,8 @@ impl CapsState {
 
     /// HUD line of the caps path.
     pub fn hud(&self, enabled: bool, patch_count: usize) -> String {
-        hud_with_mismatches(sage_caps_hud_line(enabled, &self.last, patch_count), enabled, patch_count, self.mismatches)
+        let base = hud_with_mismatches(sage_caps_hud_line(enabled, &self.last, patch_count), enabled, patch_count, self.mismatches);
+        hud_with_cache(base, enabled, patch_count, self.cache)
     }
 }
 
@@ -34,6 +37,15 @@ pub fn hud_with_mismatches(base: String, enabled: bool, patch_count: usize, mism
         format!("{base}, edge mismatches {mismatches}")
     } else {
         base
+    }
+}
+
+/// Appends `, cache NN%` (share of patches whose cap word equals the previous frame's, whole percent, rounded down) while the
+/// path is active (`enabled`, within the patch limit) and a previous frame exists. A hit means an unchanged cull input, not skipped work.
+pub fn hud_with_cache(base: String, enabled: bool, patch_count: usize, cache: Option<CapCacheStats>) -> String {
+    match cache {
+        Some(c) if enabled && patch_count > 0 && patch_count <= SAGE_CAPS_MAX_PATCHES => format!("{base}, cache {}%", (c.hit_rate() * 100.0).floor() as u32),
+        _ => base,
     }
 }
 
@@ -442,6 +454,7 @@ impl State {
         self.sage_caps_st.mismatches = make_caps_edge_consistent(&mut caps, &self.sage_caps_st.edges);
         let words = caps_to_write(true, pc, Some(&caps));
         self.queue.write_buffer(&self.mesh.caps, 0, bytemuck::cast_slice(&words));
+        self.sage_caps_st.cache = if self.sage_caps_st.written { Some(cap_cache_stats(&self.sage_caps_st.last, &words)) } else { None };
         self.sage_caps_st.prev = levels;
         self.sage_caps_st.last = words;
         self.sage_caps_st.written = true;
@@ -754,6 +767,18 @@ mod tests {
         assert_eq!((a.entered, a.hits, a.total), (1, 1, 2));
         let b = cap_cache_stats(&[2, n, 4], &[]);
         assert_eq!((b.left, b.hits, b.total), (2, 1, 3));
+    }
+
+    #[test]
+    fn hud_cache_suffix_rules() {
+        let c = Some(CapCacheStats { hits: 3, total: 4, ..Default::default() });
+        assert_eq!(hud_with_cache("x".into(), true, 10, c), "x, cache 75%");
+        assert_eq!(hud_with_cache("x".into(), false, 10, c), "x");
+        assert_eq!(hud_with_cache("x".into(), true, SAGE_CAPS_MAX_PATCHES + 1, c), "x");
+        assert_eq!(hud_with_cache("x".into(), true, 10, None), "x");
+        assert_eq!(hud_with_cache("x".into(), true, 0, c), "x");
+        let third = Some(CapCacheStats { hits: 1, total: 3, ..Default::default() });
+        assert_eq!(hud_with_cache("x".into(), true, 3, third), "x, cache 33%");
     }
 
     #[test]
