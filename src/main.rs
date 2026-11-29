@@ -2508,6 +2508,16 @@ fn effective_geom_err(info: &PatchSelfInfo) -> f32 {
     info.geom_err * (1.0 + 0.5 * u + 0.5 * a)
 }
 
+/// SAGE: confidence in a patch record, `(1 - u) * (1 - a)` with u = uncertainty / 255 and a = age / (age + 64) (the same age
+/// term as `effective_geom_err`). Assumes uncertainty and staleness are independent. 1.0 for a fresh certain record, 0 at
+/// uncertainty 255, strictly falling with age, always within 0..=1.
+#[allow(dead_code)]
+fn descriptor_confidence(info: &PatchSelfInfo) -> f32 {
+    let u = info.uncertainty as f32 / 255.0;
+    let age = info.age_frames as f32;
+    ((1.0 - u) * (1.0 - age / (age + 64.0))).clamp(0.0, 1.0)
+}
+
 /// Importance-weighted error removed by going from `level` to `level + 1`. 0 at or beyond `TILE_LEVEL`; negative or
 /// non-finite importance counts as 0.
 #[allow(dead_code)]
@@ -9531,6 +9541,22 @@ mod effective_err_tests {
 
     fn inf(err: f32, unc: u8, age: u16) -> PatchSelfInfo {
         PatchSelfInfo { geom_err: err, disp_max: 0.0, curvature: 0.0, uncertainty: unc, tile_state: 1, age_frames: age }
+    }
+
+    #[test]
+    fn descriptor_confidence_bounds_and_monotone() {
+        assert_eq!(descriptor_confidence(&inf(1.0, 0, 0)), 1.0);
+        assert_eq!(descriptor_confidence(&inf(1.0, 255, 0)), 0.0);
+        let mut prev = 1.0f32;
+        for a in [1u16, 8, 64, 1000, u16::MAX] {
+            let c = descriptor_confidence(&inf(1.0, 10, a));
+            assert!(c < prev && (0.0..=1.0).contains(&c));
+            prev = c;
+        }
+        for u in 0..=255u16 {
+            let c = descriptor_confidence(&inf(1.0, u as u8, 17));
+            assert!((0.0..=1.0).contains(&c));
+        }
     }
 
     #[test]
