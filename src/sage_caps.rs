@@ -483,6 +483,47 @@ pub fn plateau_lift_cost_benefit(group: &[u32], caps: &[u32], levels: &[u32], pa
     (cost, benefit)
 }
 
+/// Like `raise_plateaus` but lifts allocator LEVELS together with caps, so plateaus whose members sit at `level == cap` (every
+/// plateau the allocator produces, see DECISIONS 2026-11-29) can use the budget the edge pass freed. Plateaus come from
+/// `cap_plateaus` with headroom ignored; one step lifts the best benefit-per-quad plateau (`plateau_lift_cost_benefit`, ties:
+/// lowest first member) by one: `cap += 1`, `level = max(level, cap + 1)`, if effective quads (`level_quads(min(level, cap))`
+/// over all patches, `CAP_NONE` = level) stay <= `budget`. Binding edges only join plateaus with `wanted > cap`, so a lifted
+/// cap never passes the view's wanted level and an input with 0 effective mismatches stays at 0. Nothing is lifted if the input
+/// already exceeds `budget`. At most `max_raises` steps, O(n) each: a bench pass, not a per-frame one. Returns the lift count.
+/// Pure, deterministic.
+#[allow(dead_code)]
+pub fn raise_levels_with_caps(caps: &mut [u32], levels: &mut [u32], patches: &[SagePatch], edges: &[(u32, u32)], wanted: &[u32], budget: f64, max_raises: u32) -> u32 {
+    let n = caps.len().min(levels.len()).min(patches.len());
+    let eff = |caps: &[u32], levels: &[u32]| -> f64 { (0..n).map(|i| level_quads(levels[i].min(caps[i]))).sum() };
+    let mut quads = eff(caps, levels);
+    let mut done = 0;
+    while done < max_raises {
+        let unbounded = vec![u32::MAX; n];
+        let groups = cap_plateaus(&caps[..n], &unbounded, edges, wanted);
+        let mut best: Option<(f64, usize)> = None;
+        for (gi, g) in groups.iter().enumerate() {
+            let (cost, benefit) = plateau_lift_cost_benefit(g, &caps[..n], &levels[..n], patches);
+            if benefit <= 0.0 || cost <= 0.0 || quads + cost > budget {
+                continue;
+            }
+            let ratio = benefit / cost;
+            if best.is_none_or(|(r, _)| ratio > r) {
+                best = Some((ratio, gi));
+            }
+        }
+        let Some((_, gi)) = best else { break };
+        let (cost, _) = plateau_lift_cost_benefit(&groups[gi], &caps[..n], &levels[..n], patches);
+        for &i in &groups[gi] {
+            let i = i as usize;
+            caps[i] += 1;
+            levels[i] = levels[i].max(caps[i]);
+        }
+        quads += cost;
+        done += 1;
+    }
+    done
+}
+
 /// Source-data flags of a [`DescriptorExt`] (bit set).
 pub const SOURCE_CAGE: u8 = 1;
 pub const SOURCE_TILE: u8 = 2;
@@ -888,5 +929,39 @@ mod tests {
         assert!(cn > 0.0);
         assert_eq!(bn, 0.0);
         assert_eq!(plateau_lift_cost_benefit(&[0, 7], &[caps::CAP_NONE], &[2], &ps), (0.0, 0.0));
+    }
+
+    #[test]
+    fn lift_levels_with_caps_fires_where_raise_plateaus_cannot() {
+        let (ps, edges) = sphere_like(12);
+        let wanted = vec![9u32; 12];
+        let base_levels = vec![2u32; 12]; // level == cap: raise_plateaus is a no-op here
+        let mut c0 = vec![2u32; 12];
+        assert_eq!(raise_plateaus(&mut c0, &base_levels, &ps, &edges, &wanted, 1.0e9, 100), 0);
+        for budget in [12.0 * 16.0, 12.0 * 64.0 + 100.0, 12.0 * 256.0, 1.0e9] {
+            let (mut caps, mut levels) = (vec![2u32; 12], base_levels.clone());
+            let eff0: Vec<u32> = levels.iter().zip(&caps).map(|(&l, &c)| l.min(c)).collect();
+            let before = weighted_error(&ps, &eff0);
+            let k = raise_levels_with_caps(&mut caps, &mut levels, &ps, &edges, &wanted, budget, 20);
+            let eff: Vec<u32> = levels.iter().zip(&caps).map(|(&l, &c)| l.min(c)).collect();
+            assert!(levels_quads(&eff) <= budget.max(12.0 * 16.0) + 1e-9, "budget {budget}");
+            assert!(weighted_error(&ps, &eff) <= before + 1e-12);
+            assert_eq!(count_effective_mismatches(&caps, &edges, &wanted), 0);
+            if budget > 12.0 * 64.0 {
+                assert!(k >= 1, "budget {budget}");
+            }
+        }
+        // deterministic, no-op without room
+        let (mut a, mut al) = (vec![2u32; 12], base_levels.clone());
+        let (mut b, mut bl) = (vec![2u32; 12], base_levels.clone());
+        let ra = raise_levels_with_caps(&mut a, &mut al, &ps, &edges, &wanted, 5000.0, 50);
+        let rb = raise_levels_with_caps(&mut b, &mut bl, &ps, &edges, &wanted, 5000.0, 50);
+        assert_eq!((ra, &a, &al), (rb, &b, &bl));
+        let (mut c, mut cl) = (vec![2u32; 12], base_levels.clone());
+        assert_eq!(raise_levels_with_caps(&mut c, &mut cl, &ps, &edges, &wanted, 12.0 * 16.0, 50), 0);
+        // CAP_NONE patches are never touched
+        let (mut d, mut dl) = (vec![caps::CAP_NONE, 2], vec![4u32, 2]);
+        raise_levels_with_caps(&mut d, &mut dl, &ps[..2], &[(0, 1)], &[9], 1.0e9, 10);
+        assert_eq!((d[0], dl[0]), (caps::CAP_NONE, 4));
     }
 }
