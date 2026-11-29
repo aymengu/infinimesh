@@ -263,7 +263,9 @@ pub fn run_bench_full(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
 
 /// Header of `run_caps_bench`. `cpu_ms` = wall time of plan + edge pass + metrics for the frame (varies between runs); every other
 /// column is deterministic.
-pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms\n";
+/// Pixel size one edge level stands for in the caps bench (renderer default `target_px` 3 at `lod_scale` 1).
+pub const CAPS_LOD_PX: f32 = 3.0;
+pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms,quads_aware,err_aware,mismatch_aware\n";
 
 /// Caps-path bench: the same camera path and patch frames as `run_bench_full`, but each frame is planned as the caps path does
 /// (`caps_frame_stats`, previous levels carried over, `max_step` 1) and plain caps are compared with edge-consistent caps.
@@ -281,16 +283,20 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
     let (centre, half_diag) = ((lo + hi) * 0.5, ((hi - lo) * 0.5).length().max(1e-6));
     let path = bench_camera_path(frames, half_diag * radius, centre);
     let patch_frames = bench_frames(mesh, &path, BENCH_VIEWPORT);
-    let edges = crate::sage_caps::shared_edges(&mesh.quads);
+    let ev = crate::sage_caps::shared_edges_with_verts(&mesh.quads);
+    let edges: Vec<(u32, u32)> = ev.iter().map(|e| (e.0, e.1)).collect();
+    let proj = Mat4::perspective_rh(BENCH_FOV, BENCH_VIEWPORT.0 as f32 / BENCH_VIEWPORT.1 as f32, BENCH_NEAR, BENCH_FAR);
     let budget = mesh.quads.len() as f64 * quads_per_cage_quad;
     let mut prev: Vec<u32> = Vec::new();
     for (f, patches) in patch_frames.iter().enumerate() {
+        let vp = proj * Mat4::look_at_rh(path[f].eye, path[f].target, Vec3::Y);
+        let wanted = crate::sage_caps::edge_wanted_levels(&mesh.pos, &ev, vp, (BENCH_VIEWPORT.0 as f32, BENCH_VIEWPORT.1 as f32), 1.0 / (BENCH_FOV * 0.5).tan(), BENCH_NEAR * 4.0, CAPS_LOD_PX);
         let t = std::time::Instant::now();
-        let (st, levels) = crate::sage_caps::caps_frame_stats(patches, &prev, budget, &edges);
+        let (st, levels) = crate::sage_caps::caps_frame_stats(patches, &prev, budget, &edges, &wanted);
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         prev = levels;
         out.push_str(&format!(
-            "{f},{},{},{},{},{},{},{},{}\n",
+            "{f},{},{},{},{},{},{},{},{},{},{},{}\n",
             cell(st.quads_plain, 0),
             cell(st.quads_consistent, 0),
             cell(st.err_plain, 4),
@@ -298,7 +304,10 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
             st.mismatches_plain,
             st.mismatches_consistent,
             st.capped,
-            cell(ms, 3)
+            cell(ms, 3),
+            cell(st.quads_aware, 0),
+            cell(st.err_aware, 4),
+            st.mismatches_aware
         ));
     }
     out
@@ -536,15 +545,32 @@ mod tests {
         let b = run_caps_bench(&m, 6, 16.0, 2.5);
         assert!(a.starts_with(CAPS_HEADER));
         assert_eq!(a.lines().count(), 7);
-        let strip = |s: &str| s.lines().map(|l| l.rsplit_once(',').unwrap().0.to_string()).collect::<Vec<_>>();
+        let strip = |s: &str| s.lines().map(|l| l.split(',').enumerate().filter(|(i, _)| *i != 8).map(|(_, c)| c).collect::<Vec<_>>().join(",")).collect::<Vec<_>>();
         assert_eq!(strip(&a), strip(&b));
         for l in a.lines().skip(1) {
             let c: Vec<&str> = l.split(',').collect();
-            assert_eq!(c.len(), 9);
+            assert_eq!(c.len(), CAPS_HEADER.trim_end().split(',').count());
+            assert_eq!(c.len(), 12);
             assert_eq!(c[6], "0", "no mismatches after the pass: {l}");
+            assert_eq!(c[11], "0", "no effective mismatches after the aware pass: {l}");
+            let (qa, qc): (f64, f64) = (c[9].parse().unwrap(), c[2].parse().unwrap());
+            assert!(qa >= qc, "aware never has fewer quads than consistent: {l}");
         }
         assert_eq!(run_caps_bench(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, 4, 16.0, 2.5), CAPS_HEADER);
         assert!(matches!(parse_bench_args(&["x".into(), "--bench".into(), "m".into(), "--caps".into()]), Some(Ok(BenchArgs { caps: true, .. }))));
+    }
+
+    #[test]
+    fn caps_bench_builtin_sphere_aware_columns() {
+        let m = crate::load_obj_str(&bench_builtin_obj("sphere").unwrap()).unwrap();
+        let out = run_caps_bench(&m, 8, 16.0, 0.9);
+        assert_eq!(out.lines().count(), 9);
+        for l in out.lines().skip(1) {
+            let c: Vec<&str> = l.split(',').collect();
+            let (qa, qc, qp): (f64, f64, f64) = (c[9].parse().unwrap(), c[2].parse().unwrap(), c[1].parse().unwrap());
+            assert!(qa >= qc && qa <= qp, "plain {qp} aware {qa} consistent {qc}");
+            assert_eq!(c[11], "0");
+        }
     }
 
     #[test]

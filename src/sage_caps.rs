@@ -163,6 +163,11 @@ pub struct CapsFrameStats {
     pub mismatches_plain: u32,
     pub mismatches_consistent: u32,
     pub capped: u32,
+    /// After `make_caps_edge_aware` with the frame's wanted edge levels.
+    pub quads_aware: f64,
+    pub err_aware: f64,
+    /// Effective mismatches (`count_effective_mismatches`) left after the aware pass.
+    pub mismatches_aware: u32,
 }
 
 /// Edges whose two patches are both capped with different caps.
@@ -242,12 +247,14 @@ pub fn make_caps_edge_aware(caps: &mut [u32], edges: &[(u32, u32)], wanted: &[u3
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
-pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges: &[(u32, u32)]) -> (CapsFrameStats, Vec<u32>) {
+pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges: &[(u32, u32)], wanted: &[u32]) -> (CapsFrameStats, Vec<u32>) {
     let (levels, plain) = plan_caps(patches, prev, budget, 1);
     let mut cons = plain.clone();
     make_caps_edge_consistent(&mut cons, edges);
+    let mut aware = plain.clone();
+    let mismatches_aware = make_caps_edge_aware(&mut aware, edges, wanted);
     let eff = |caps: &[u32]| -> Vec<u32> { levels.iter().zip(caps).map(|(&l, &c)| l.min(c)).collect() };
-    let (ep, ec) = (eff(&plain), eff(&cons));
+    let (ep, ec, ea) = (eff(&plain), eff(&cons), eff(&aware));
     let stats = CapsFrameStats {
         quads_plain: levels_quads(&ep),
         quads_consistent: levels_quads(&ec),
@@ -256,6 +263,9 @@ pub fn caps_frame_stats(patches: &[SagePatch], prev: &[u32], budget: f64, edges:
         mismatches_plain: count_mismatches(&plain, edges),
         mismatches_consistent: count_mismatches(&cons, edges),
         capped: plain.iter().filter(|&&c| c != caps::CAP_NONE).count() as u32,
+        quads_aware: levels_quads(&ea),
+        err_aware: weighted_error(patches, &ea),
+        mismatches_aware,
     };
     (stats, levels)
 }
@@ -405,14 +415,18 @@ mod tests {
         let cube = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
         let edges = shared_edges(&cube);
         let ps: Vec<SagePatch> = (0..6).map(|i| patch(0.1 + 0.15 * i as f32, 0.2 + i as f32)).collect();
-        let (a, la) = caps_frame_stats(&ps, &[], 5_000.0, &edges);
-        let (b, lb) = caps_frame_stats(&ps, &[], 5_000.0, &edges);
+        let wanted: Vec<u32> = (0..edges.len() as u32).map(|i| i % 4).collect();
+        let (a, la) = caps_frame_stats(&ps, &[], 5_000.0, &edges, &wanted);
+        let (b, lb) = caps_frame_stats(&ps, &[], 5_000.0, &edges, &wanted);
         assert_eq!((a, &la), (b, &lb));
         assert!(a.quads_consistent <= a.quads_plain + 1e-9);
         assert_eq!(a.mismatches_consistent, 0);
+        assert_eq!(a.mismatches_aware, 0);
+        assert!(a.quads_aware + 1e-9 >= a.quads_consistent && a.quads_aware <= a.quads_plain + 1e-9);
+        assert!(a.err_aware <= a.err_consistent + 1e-9);
         assert!(a.err_consistent + 1e-12 >= a.err_plain);
         assert_eq!(a.capped, 6);
-        let (c, _) = caps_frame_stats(&ps, &la, 5_000.0, &edges);
+        let (c, _) = caps_frame_stats(&ps, &la, 5_000.0, &edges, &wanted);
         assert_eq!(c.mismatches_consistent, 0);
     }
 
