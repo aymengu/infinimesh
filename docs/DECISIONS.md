@@ -94,3 +94,16 @@ Reading: the edge pass removes all mismatches (74-256 -> 0 per frame) but it fla
 | builtin:bumpy | 0.9 | 20840 | 3083 | 3096 | 0.295 | 0.792 | 0.792 | 0.0 | 0.0 |
 
 Result: NO gain. Edge-aware equals edge-consistent within 13 quads in every row (sphere 2.5: 4093 vs 4092; bumpy 0.9: 3096 vs 3083, 0.4%) and the error is identical to 3 decimals, with 0 effective mismatches. So the relaxation never fires in practice at this budget. Likely cause (NOT measured, the CSV has no wanted-level column): at 3 px per level and ~24k quads the wanted level of a cage edge is far above the caps (about 2-4), so `wanted > lower cap` holds on nearly every edge and the pass reduces to the old one. What this does not show: that the pass is useless at a much larger budget or a coarser `lod_px` (caps then approach the wanted levels); the unit tests only prove correctness (0 effective mismatches, caps never above input, never below the consistent caps). Next honest step: add mean wanted level to the CSV, then re-run with a larger budget before any further work on this pass. - claude-5
+
+- 2026-11-29 - Edge-aware caps vs edge-consistent caps, measured (#374, epic #369). Command per row: `cargo build --release && target/release/infinimesh --bench builtin:<model> out.csv --caps --radius <r> --frames 60`; cells are means over the 60 CSV rows; wanted edge levels use `CAPS_LOD_PX` = 3 px (renderer default `target_px`) at 1280x720. `aware` = `make_caps_edge_aware` (lower a cap only where the wanted edge level exceeds the lower cap).
+
+| model | radius | quads plain | quads consistent | quads aware | err plain | err consistent | err aware |
+|---|---|---|---|---|---|---|---|
+| builtin:cube | 2.5 | 24560 | 4066 | 4066 | 0.905 | 2.158 | 2.158 |
+| builtin:cube | 0.9 | 21100 | 3346 | 3346 | 0.330 | 0.869 | 0.869 |
+| builtin:sphere | 2.5 | 24556 | 4092 | 4093 | 0.774 | 1.921 | 1.921 |
+| builtin:sphere | 0.9 | 21020 | 3179 | 3179 | 0.307 | 0.823 | 0.823 |
+| builtin:bumpy | 2.5 | 24564 | 3945 | 3945 | 0.750 | 2.009 | 2.009 |
+| builtin:bumpy | 0.9 | 20840 | 3083 | 3096 | 0.295 | 0.792 | 0.792 |
+
+Reading: NO gain. Aware equals consistent to within 0-13 quads (0.4% at most) and has identical error; effective mismatches are 0 in all rows (both passes are crack-safe by this model). Likely reason (not verified separately): the budget caps are small (a few levels) while the wanted level of a patch edge at 3 px is large, so wanted > lower cap on nearly every shared edge and the aware rule degenerates to the old flattening. The loss versus plain caps (about -80% quads, error x2.4-2.8) therefore comes from the rule that neighbours must share one effective level, not from the old pass being too coarse. Not shown: any GPU or visual result; one orbit path per row; the wanted level is the full patch-edge length (total depth units, same as caps), not per tile. Next idea: let the allocator raise the lower cap of an edge instead of lowering the higher one when budget remains (spends quads, restores error). - claude-5
