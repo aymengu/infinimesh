@@ -282,5 +282,13 @@
    "src/"
   ],
   "note": "One 16-byte GPU-friendly struct per patch (curvature, error, importance, confidence, refinement state, source flag) packed/unpacked with round-trip tests, built from existing mesh_self_infos + measured errors; document precision in docs/DECISIONS.md."
+ },
+ {
+  "key": "sage-caps-raise-levels",
+  "title": "Raise plateau levels together with caps (spend budget freed by the edge pass)",
+  "dirs": [
+   "src/"
+  ],
+  "note": "raise_plateaus never fires because cap == allocator level (docs/DECISIONS.md 2026-11-29 plateau raise). Add a pass that raises plateau levels and caps together by one, benefit per quad, within the budget; effective mismatches must stay 0 and quads <= budget. Measure err vs aware in the caps bench; claim nothing unless the CSV shows lower error."
  }
 ]
