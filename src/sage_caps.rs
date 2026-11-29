@@ -410,7 +410,7 @@ pub fn caps_frame_stats_full(patches: &[SagePatch], prev: &[u32], budget: f64, e
     raise_plateaus(&mut raised, &levels, patches, edges, wanted, budget, 20 * levels.len() as u32 + 20);
     let mismatches_raised = count_effective_mismatches(&raised, edges, wanted);
     let (mut lifted, mut lifted_levels) = (aware.clone(), levels.clone());
-    raise_levels_with_caps(&mut lifted, &mut lifted_levels, patches, edges, wanted, budget, 20 * levels.len() as u32 + 20);
+    raise_levels_with_caps(&mut lifted, &mut lifted_levels, patches, edges, wanted, budget, (20 * levels.len() as u32 + 20).min(256));
     let mismatches_lifted = count_effective_mismatches(&lifted, edges, wanted);
     let el: Vec<u32> = lifted_levels.iter().zip(&lifted).map(|(&l, &c)| l.min(c)).collect();
     let eff = |caps: &[u32]| -> Vec<u32> { levels.iter().zip(caps).map(|(&l, &c)| l.min(c)).collect() };
