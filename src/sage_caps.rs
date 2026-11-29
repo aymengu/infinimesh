@@ -461,6 +461,39 @@ impl State {
     }
 }
 
+/// Source-data flags of a [`DescriptorExt`] (bit set).
+pub const SOURCE_CAGE: u8 = 1;
+pub const SOURCE_TILE: u8 = 2;
+pub const SOURCE_RECOVERABLE: u8 = 4;
+
+/// Extra per-patch geometry-intelligence descriptor packed in one `u32` (w3).
+/// Layout (LSB first): importance u8 | level u8 | source flags u8 | confidence u8.
+/// importance/confidence are quantised to 8 bits over 0..1 (round-trip error <= 1/510).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct DescriptorExt {
+    pub importance: f32,
+    pub level: u8,
+    pub source: u8,
+    pub confidence: f32,
+}
+
+fn q8(v: f32) -> u32 {
+    if v.is_nan() { 0 } else { (v.clamp(0.0, 1.0) * 255.0).round() as u32 }
+}
+
+pub fn pack_descriptor_ext(d: &DescriptorExt) -> u32 {
+    q8(d.importance) | (d.level as u32) << 8 | (d.source as u32) << 16 | q8(d.confidence) << 24
+}
+
+pub fn unpack_descriptor_ext(w: u32) -> DescriptorExt {
+    DescriptorExt {
+        importance: (w & 255) as f32 / 255.0,
+        level: (w >> 8 & 255) as u8,
+        source: (w >> 16 & 255) as u8,
+        confidence: (w >> 24) as f32 / 255.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +829,24 @@ mod tests {
         // looking away from the quad makes it invisible
         let c = cage_patches_look(&m, &infos, eye, Vec3::new(0.0, 0.0, 9.0), FOV_Y, 800.0);
         assert_eq!(c[0].importance, 0.0);
+    }
+
+    #[test]
+    fn descriptor_ext_round_trip_and_clamps() {
+        for k in 0..=1000 {
+            let v = k as f32 / 1000.0;
+            let d = DescriptorExt { importance: v, level: 7, source: SOURCE_CAGE | SOURCE_RECOVERABLE, confidence: 1.0 - v };
+            let u = unpack_descriptor_ext(pack_descriptor_ext(&d));
+            assert!((u.importance - v).abs() <= 1.0 / 255.0 && (u.confidence - (1.0 - v)).abs() <= 1.0 / 255.0);
+            assert_eq!((u.level, u.source), (7, SOURCE_CAGE | SOURCE_RECOVERABLE));
+        }
+        let d = DescriptorExt { importance: f32::NAN, level: 255, source: 0, confidence: 5.0 };
+        let u = unpack_descriptor_ext(pack_descriptor_ext(&d));
+        assert_eq!((u.importance, u.confidence), (0.0, 1.0));
+        let n = unpack_descriptor_ext(pack_descriptor_ext(&DescriptorExt { importance: -3.0, ..Default::default() }));
+        assert_eq!(n.importance, 0.0);
+        assert_eq!(unpack_descriptor_ext(0), DescriptorExt::default());
+        assert_eq!(unpack_descriptor_ext(pack_descriptor_ext(&DescriptorExt { level: 255, ..Default::default() })).level, 255);
+        let _ = SOURCE_TILE;
     }
 }
