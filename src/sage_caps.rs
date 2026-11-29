@@ -244,6 +244,43 @@ pub fn make_caps_edge_aware(caps: &mut [u32], edges: &[(u32, u32)], wanted: &[u3
     count_effective_mismatches(caps, edges, wanted)
 }
 
+/// Raisable plateaus: groups of capped patches with the same cap, connected by shared edges whose wanted level exceeds that cap
+/// (those edges are where the cap binds, so raising only part of a group would create an effective mismatch). A group is
+/// returned only if every member has allocator level > cap (there is something to gain). Members are sorted, groups are ordered
+/// by their lowest member, so the result is deterministic. `CAP_NONE` patches and out-of-range edge ends are ignored; a missing
+/// `wanted[i]` means no view constraint (the edge never binds). Pure.
+#[allow(dead_code)]
+pub fn cap_plateaus(caps: &[u32], levels: &[u32], edges: &[(u32, u32)], wanted: &[u32]) -> Vec<Vec<u32>> {
+    let n = caps.len().min(levels.len());
+    let capped = |i: u32| (i as usize) < n && caps[i as usize] != caps::CAP_NONE;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
+        }
+        x
+    }
+    for (i, &(a, b)) in edges.iter().enumerate() {
+        if a != b && capped(a) && capped(b) && caps[a as usize] == caps[b as usize] && wanted.get(i).is_some_and(|&w| w > caps[a as usize]) {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra.max(rb) as usize] = ra.min(rb);
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for i in 0..n as u32 {
+        if capped(i) {
+            let r = find(&mut parent, i);
+            groups.entry(r).or_default().push(i);
+        }
+    }
+    let mut out: Vec<Vec<u32>> = groups.into_values().filter(|g| g.iter().all(|&i| levels[i as usize] > caps[i as usize])).collect();
+    out.sort_by_key(|g| g[0]);
+    out
+}
+
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
@@ -528,6 +565,26 @@ mod tests {
         let l = edge_wanted_levels(&pos, &[(0, 1, 0, 1)], vp, (1280.0, 720.0), 2.07, 0.04, 40.0);
         assert_eq!(l.len(), 1);
         assert!(l[0] < 64);
+    }
+
+    #[test]
+    fn plateaus_group_equal_caps_over_binding_edges() {
+        let edges = [(0, 1), (1, 2), (3, 4)];
+        // 0-1 equal cap 2 and wanted 5 > 2 -> joined; 1-2 differ -> not joined; 3-4 equal cap 4 but wanted 3 <= 4 -> not joined
+        let caps = [2, 2, 3, 4, 4, caps::CAP_NONE];
+        let levels = [6, 6, 6, 6, 6, 6];
+        let g = cap_plateaus(&caps, &levels, &edges, &[5, 5, 3]);
+        assert_eq!(g, vec![vec![0, 1], vec![2], vec![3], vec![4]]);
+        assert_eq!(cap_plateaus(&caps, &levels, &edges, &[5, 5, 3]), g, "deterministic");
+    }
+
+    #[test]
+    fn plateaus_need_headroom_and_skip_uncapped() {
+        let edges = [(0, 1)];
+        let g = cap_plateaus(&[2, 2], &[2, 6], &edges, &[9]);
+        assert!(g.is_empty(), "one member already at its level: whole plateau not raisable");
+        assert_eq!(cap_plateaus(&[2, 2], &[6, 6], &edges, &[]), vec![vec![0], vec![1]], "missing wanted never binds");
+        assert!(cap_plateaus(&[caps::CAP_NONE], &[6], &[(0, 7)], &[1]).is_empty());
     }
 
     #[test]
