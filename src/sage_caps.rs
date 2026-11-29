@@ -69,6 +69,46 @@ pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
     out
 }
 
+/// Like `shared_edges`, plus the two (sorted) vertex indices of each shared edge: `(patch a, patch b, vertex lo, vertex hi)`.
+/// Same edges in the same order as `shared_edges` (identical `(a, b)` sequence), so `out[i]` and `shared_edges(q)[i]` describe
+/// the same edge. Pure.
+#[allow(dead_code)]
+pub fn shared_edges_with_verts(quads: &[[u32; 4]]) -> Vec<(u32, u32, u32, u32)> {
+    let mut map: std::collections::BTreeMap<(u32, u32), Vec<u32>> = std::collections::BTreeMap::new();
+    for (qi, q) in quads.iter().enumerate() {
+        for k in 0..4 {
+            let (a, b) = (q[k], q[(k + 1) % 4]);
+            map.entry((a.min(b), a.max(b))).or_default().push(qi as u32);
+        }
+    }
+    let mut out: Vec<(u32, u32, u32, u32)> =
+        map.iter().filter(|(_, v)| v.len() == 2 && v[0] != v[1]).map(|(k, v)| (v[0].min(v[1]), v[0].max(v[1]), k.0, k.1)).collect();
+    out.sort_unstable_by_key(|e| (e.0, e.1));
+    out
+}
+
+/// Wanted level of every shared edge for one camera, CPU copy of `edge_n` + `lv_of` in src/cull.wgsl: both end points are
+/// projected with `view_proj`; if either has `w < near_w` (the shader uses `4 * near`) the length falls back to the world length
+/// x `proj_y` x 0.5 x viewport height / `near_w`, else it is the NDC distance x 0.5 x viewport. Then `wanted_edge_level(px, lod_px)`.
+/// `edges[i] = (_, _, v0, v1)` as from `shared_edges_with_verts`; an out-of-range vertex gives level 0. Pure, never panics.
+#[allow(dead_code)]
+pub fn edge_wanted_levels(pos: &[Vec3], edges: &[(u32, u32, u32, u32)], view_proj: glam::Mat4, viewport: (f32, f32), proj_y: f32, near_w: f32, lod_px: f32) -> Vec<u32> {
+    edges
+        .iter()
+        .map(|&(_, _, v0, v1)| {
+            let (Some(&pa), Some(&pb)) = (pos.get(v0 as usize), pos.get(v1 as usize)) else { return 0 };
+            let (a, b) = (view_proj * pa.extend(1.0), view_proj * pb.extend(1.0));
+            let px = if a.w < near_w || b.w < near_w {
+                (pa - pb).length() * proj_y * 0.5 * viewport.1 / near_w.max(1e-12)
+            } else {
+                let d = glam::Vec2::new(a.x / a.w - b.x / b.w, a.y / a.w - b.y / b.w) * 0.5 * glam::Vec2::new(viewport.0, viewport.1);
+                d.length()
+            };
+            wanted_edge_level(px, lod_px)
+        })
+        .collect()
+}
+
 /// Makes caps agree across shared edges so both patches compute the same edge level (no cracks from different `capl`).
 /// Patches joined by an edge whose two words are both capped (not `CAP_NONE`) form a region (union-find); every patch of a region
 /// gets the lowest cap in it. Exact fixed point in O(n + e) (an earlier sweep version stopped after 64 sweeps and left
@@ -445,6 +485,35 @@ mod tests {
         let chain: Vec<(u32, u32)> = (0..n - 1).map(|i| (i, i + 1)).collect();
         assert_eq!(make_caps_edge_aware(&mut c, &chain, &vec![8; chain.len()]), 0);
         assert!(c.iter().all(|&x| x == 2));
+    }
+
+    #[test]
+    fn edge_wanted_levels_double_length_adds_one_level() {
+        let quads = [[0u32, 1, 2, 3], [1, 4, 5, 2]];
+        let ev = shared_edges_with_verts(&quads);
+        let pairs: Vec<(u32, u32)> = ev.iter().map(|e| (e.0, e.1)).collect();
+        assert_eq!(pairs, shared_edges(&quads));
+        assert_eq!(ev, vec![(0, 1, 1, 2)]);
+        let (proj_y, vp_size) = (1.0 / (0.9f32 * 0.5).tan(), (1280.0f32, 720.0f32));
+        let proj = glam::Mat4::perspective_rh(0.9, vp_size.0 / vp_size.1, 0.01, 1.0e5);
+        let vp = proj * glam::Mat4::look_at_rh(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let pos = [Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO];
+        let short = [(0, 1, 0, 1)];
+        let long = [(0, 1, 0, 2)];
+        let a = edge_wanted_levels(&pos, &short, vp, vp_size, proj_y, 0.04, 40.0);
+        let b = edge_wanted_levels(&pos, &long, vp, vp_size, proj_y, 0.04, 40.0);
+        assert_eq!((a[0], b[0]), (2, 3));
+        assert!(edge_wanted_levels(&pos, &[(0, 1, 0, 99)], vp, vp_size, proj_y, 0.04, 40.0) == vec![0]);
+    }
+
+    #[test]
+    fn edge_wanted_levels_near_plane_fallback_is_finite() {
+        let proj = glam::Mat4::perspective_rh(0.9, 1.7, 0.01, 1.0e5);
+        let vp = proj * glam::Mat4::look_at_rh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let pos = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, -0.001)];
+        let l = edge_wanted_levels(&pos, &[(0, 1, 0, 1)], vp, (1280.0, 720.0), 2.07, 0.04, 40.0);
+        assert_eq!(l.len(), 1);
+        assert!(l[0] < 64);
     }
 
     #[test]
