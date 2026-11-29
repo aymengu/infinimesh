@@ -150,3 +150,13 @@ Reading: 93-94% of the cap words are identical to the previous frame on average,
 | w3 | 24-31 | confidence | u8 over 0..1 = (1 - uncertainty/255) * (1 - age/(age+64)), same error as importance |
 
 `pack_self_info` still writes w3 = 0; `full_descriptor` adds w3. Original geometry is not stored here: the cage stays the source, the descriptor only describes it. Not wired: this is a CPU model, nothing is uploaded to the GPU and no gain is claimed. - claude-5
+
+- 2026-11-29 - Lifted plateau, measured (#414, epic #409). Command per row: `cargo build --release && target/release/infinimesh --bench builtin:<model> out.csv --caps --radius 0.9 --frames 60`; means over the 60 CSV rows; `lifted` = `raise_levels_with_caps` on the aware result (levels and caps raised together within the budget).
+
+| model | radius | quads plain | quads aware | quads lifted | err plain | err aware | err lifted |
+|---|---|---|---|---|---|---|---|
+| builtin:cube | 0.9 | 21100 | 3346 | 21180 | 0.330 | 0.869 | 0.211 |
+| builtin:sphere | 0.9 | 21020 | 3179 | 20880 | 0.307 | 0.823 | 0.202 |
+| builtin:bumpy | 0.9 | 20840 | 3096 | 21270 | 0.295 | 0.792 | 0.195 |
+
+Reading: in this CPU model the lifted pass spends the budget the edge pass freed (about 6.3-6.9x the aware quads) and its summed model error is lower than aware in 179 of 180 rows (all rows for cube and bumpy, 59 of 60 for sphere) and 34-36% lower than plain at about the same mean quad count (max lifted quads stay below max plain quads in all three runs). Not shown: the CSV has no mismatch column for lifted (`mismatches_lifted` is computed in `sage_caps.rs` but not exported), so crack-freedom of the lifted result is not demonstrated by this table; no GPU result, no pixel error, one orbit path per row, radius 0.9 only. The claim is limited to the model-error numbers above. - claude-5
