@@ -1,234 +1,234 @@
 [
-  {
-    "key": "modularize",
-    "title": "Split src/main.rs into modules (mechanical, no behaviour change)",
-    "dirs": [
-      "src/"
-    ],
-    "note": "first; moves only, PR title 'refactor:' + label no-behaviour-change; order: camera, bounds+patchgrid, mesh build/refine, export, ui, sculpt, state"
-  },
-  {
-    "key": "rename",
-    "title": "Rename mega-poly to infinimesh (crate, window title, strings)",
-    "dirs": [
-      "src/",
-      "Cargo.toml"
-    ],
-    "note": "S-size"
-  },
-  {
-    "key": "layout-tests",
-    "title": "Pure-function and layout tests (list encoding round trip, Uniforms vs struct U, level math)",
-    "dirs": [
-      "src/",
-      "tests/"
-    ],
-    "note": "CI has no GPU: tests are the proof"
-  },
-  {
-    "key": "vertex-cost",
-    "title": "Cheaper displacement sampling in the vertex shader",
-    "dirs": [
-      "src/shader.wgsl",
-      "src/brush.wgsl"
-    ],
-    "note": "fewer taps, hardware-filtered storage, baked normals; measure drawn quads/ms"
-  },
-  {
-    "key": "cull-workqueue",
-    "title": "Culling: node work queue instead of per-thread DFS stack",
-    "dirs": [
-      "src/cull.wgsl"
-    ],
-    "note": "multi-pass with indirect dispatch; keep the lists encoding stable"
-  },
-  {
-    "key": "two-phase-occlusion",
-    "title": "Two-phase Hi-Z occlusion (re-test after rebuild)",
-    "dirs": [
-      "src/cull.wgsl",
-      "src/hiz.wgsl"
-    ],
-    "note": "removes popping on fast camera moves"
-  },
-  {
-    "key": "sparse-displacement",
-    "title": "Sparse hierarchical displacement storage (page table, variable resolution, eviction)",
-    "dirs": [
-      "src/main.rs",
-      "src/brush.wgsl",
-      "src/shader.wgsl"
-    ],
-    "note": "biggest limit on how much can be edited; plan in small steps"
-  },
-  {
-    "key": "gpu-picking",
-    "title": "GPU patch-id/uv pick buffer for sculpt and picking",
-    "dirs": [
-      "src/main.rs",
-      "src/shader.wgsl"
-    ],
-    "note": "picks the displaced surface instead of the cage"
-  },
-  {
-    "key": "undo-delta",
-    "title": "Incremental undo (stroke journal) instead of whole-tile slots",
-    "dirs": [
-      "src/main.rs",
-      "src/brush.wgsl"
-    ],
-    "note": "UNDO_SLOTS=256 whole-tile copies run out fast"
-  },
-  {
-    "key": "micro-raster",
-    "title": "Compute rasteriser for pixel-sized quads (visibility buffer)",
-    "dirs": [
-      "src/shader.wgsl",
-      "src/cull.wgsl"
-    ],
-    "note": "research first, keep behind a toggle"
-  },
-  {
-    "key": "limit-surface",
-    "title": "Exact subdivision (limit surface) evaluation",
-    "dirs": [
-      "src/common.wgsl",
-      "src/main.rs"
-    ],
-    "note": "replaces the blended bilinear/tangent patch; must stay crack-free on shared edges"
-  },
-  {
-    "key": "disp-seams",
-    "title": "Verify and fix displacement continuity across patch borders",
-    "dirs": [
-      "src/brush.wgsl",
-      "src/shader.wgsl"
-    ],
-    "note": "unverified risk, write a test or a debug view first"
-  },
-  {
-    "key": "multidraw",
-    "title": "Collapse the 10 per-level indirect draws",
-    "dirs": [
-      "src/main.rs",
-      "src/shader.wgsl"
-    ],
-    "note": "only if the wgpu feature is available; fall back otherwise"
-  },
-  {
-    "key": "precision",
-    "title": "Precision at extreme zoom (patch-local coordinates, beyond level 24)",
-    "dirs": [
-      "src/cull.wgsl",
-      "src/common.wgsl",
-      "src/shader.wgsl"
-    ],
-    "note": "SHADER_MAX_LEVEL=24 comes from exact f32 tile indices"
-  },
-  {
-    "key": "refine-parallel",
-    "title": "Faster base-mesh refinement (parallel or GPU Catmull-Clark)",
-    "dirs": [
-      "src/main.rs"
-    ],
-    "note": "refine_mesh is single-threaded and HashMap based"
-  },
-  {
-    "key": "sage-sculpt-descriptors",
-    "title": "SAGE: compute geom_err/frequency descriptors from sculpted tiles",
-    "dirs": [
-      "src/main.rs"
-    ],
-    "note": "GO from DECISIONS #224: one disp_level_errors pass per edited tile; measure its cost; lookahead oracle as test reference"
-  },
-  {
-    "key": "sage-blend-toggle",
-    "title": "SAGE: default-off global patch blend 0.25 toggle",
-    "dirs": [
-      "src/common.wgsl",
-      "src/main.rs"
-    ],
-    "note": "GO from DECISIONS #216: one Uniforms/struct U field, eval_pos edge-locality kept; needs screenshot/normal check"
-  },
-  {
-    "key": "sage-encode-timing",
-    "title": "Measure per-pass CPU encode time and per-stage GPU time",
-    "dirs": [
-      "src/main.rs"
-    ],
-    "note": "DECISIONS #231 NO-GO needs these numbers; timestamp queries only if the adapter has them"
-  },
-  {
-    "key": "sage-bench-modes",
-    "title": "Reproducible benchmark modes A-F with fixed camera path",
-    "dirs": [
-      "src/main.rs",
-      "docs/DECISIONS.md"
-    ],
-    "note": "mission section 9; identical conditions; never claim unmeasured gains"
-  },
-  {
-    "key": "sage-pop-audit",
-    "title": "SAGE bench: explain mode A pop=0 and make pop comparable across modes",
-    "dirs": [
-      "src/bench.rs",
-      "src/main.rs"
-    ],
-    "note": "DECISIONS bench run: A pop 0 uninvestigated; A refines hidden patches, B-F re-enter at level 0; area-weighted pop, tested"
-  },
-  {
-    "key": "sage-gpu-complexity",
-    "title": "SAGE: GPU per-patch complexity/importance pass (read-only stats, no behaviour change)",
-    "dirs": [
-      "src/cull.wgsl",
-      "src/main.rs"
-    ],
-    "note": "counts per level/importance bucket via existing STAT counters; no CPU readback in hot path"
-  },
-  {
-    "key": "sage-dashboard",
-    "title": "SAGE dashboard: heatmap display modes and per-patch inspector",
-    "dirs": [
-      "src/shader.wgsl",
-      "src/main.rs"
-    ],
-    "note": "display mode for error/importance/level; inspector explains priority terms of picked patch"
-  },
-  {
-    "key": "sage-step-lag",
-    "title": "SAGE temporal modes E/F: stop undershooting the budget (step limiter lag)",
-    "dirs": [
-      "src/main.rs"
-    ],
-    "note": "DECISIONS close-up: E/F use 66-80% of B's quads with 3-5x higher px error; try max_step by growth rate, equal-quads comparison vs B"
-  },
-  {
-    "key": "sage-f-vs-d",
-    "title": "SAGE mode F adds nothing over D after the lag fix: find a regime where temporal control helps",
-    "dirs": [
-      "src/main.rs",
-      "src/bench.rs"
-    ],
-    "note": "DECISIONS #324: F ~ D on the close-up cube (same pop_vis at budget 24). Sweep camera speed (frames per orbit) and max_step, report pop_vis and error at equal quads vs B; a non-cube model."
-  },
-  {
-    "key": "sage-bench-models",
-    "title": "SAGE bench on a second model (sphere and bumpy cage) and repeat runs",
-    "dirs": [
-      "src/bench.rs"
-    ],
-    "note": "all measured results come from one unit cube and one run; add generated sphere/bumpy OBJ inputs and a multi-run spread so conclusions do not rest on one scene"
-  },
-  {
-    "key": "sage-cull-caps",
-    "title": "Wire SAGE levels into the renderer: per-patch level cap buffer in cull (default off)",
-    "dirs": [
-      "src/cull.wgsl",
-      "src/main.rs",
-      "tests/shaders.rs"
-    ],
-    "note": "README: allocator is CPU-only, renderer runs the original path. Add a read-only caps[pid] buffer (default 0xFFFFFFFF = no cap) so cull limits d+lt to min(lmax, caps[pid]); fill it from the allocator in modes B-F; HUD shows capped patch count; flag off must be byte-identical. Cannot run a GPU in CI: naga validation + CPU model tests only."
-  },
+ {
+  "key": "modularize",
+  "title": "Split src/main.rs into modules (mechanical, no behaviour change)",
+  "dirs": [
+   "src/"
+  ],
+  "note": "first; moves only, PR title 'refactor:' + label no-behaviour-change; order: camera, bounds+patchgrid, mesh build/refine, export, ui, sculpt, state"
+ },
+ {
+  "key": "rename",
+  "title": "Rename mega-poly to infinimesh (crate, window title, strings)",
+  "dirs": [
+   "src/",
+   "Cargo.toml"
+  ],
+  "note": "S-size"
+ },
+ {
+  "key": "layout-tests",
+  "title": "Pure-function and layout tests (list encoding round trip, Uniforms vs struct U, level math)",
+  "dirs": [
+   "src/",
+   "tests/"
+  ],
+  "note": "CI has no GPU: tests are the proof"
+ },
+ {
+  "key": "vertex-cost",
+  "title": "Cheaper displacement sampling in the vertex shader",
+  "dirs": [
+   "src/shader.wgsl",
+   "src/brush.wgsl"
+  ],
+  "note": "fewer taps, hardware-filtered storage, baked normals; measure drawn quads/ms"
+ },
+ {
+  "key": "cull-workqueue",
+  "title": "Culling: node work queue instead of per-thread DFS stack",
+  "dirs": [
+   "src/cull.wgsl"
+  ],
+  "note": "multi-pass with indirect dispatch; keep the lists encoding stable"
+ },
+ {
+  "key": "two-phase-occlusion",
+  "title": "Two-phase Hi-Z occlusion (re-test after rebuild)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/hiz.wgsl"
+  ],
+  "note": "removes popping on fast camera moves"
+ },
+ {
+  "key": "sparse-displacement",
+  "title": "Sparse hierarchical displacement storage (page table, variable resolution, eviction)",
+  "dirs": [
+   "src/main.rs",
+   "src/brush.wgsl",
+   "src/shader.wgsl"
+  ],
+  "note": "biggest limit on how much can be edited; plan in small steps"
+ },
+ {
+  "key": "gpu-picking",
+  "title": "GPU patch-id/uv pick buffer for sculpt and picking",
+  "dirs": [
+   "src/main.rs",
+   "src/shader.wgsl"
+  ],
+  "note": "picks the displaced surface instead of the cage"
+ },
+ {
+  "key": "undo-delta",
+  "title": "Incremental undo (stroke journal) instead of whole-tile slots",
+  "dirs": [
+   "src/main.rs",
+   "src/brush.wgsl"
+  ],
+  "note": "UNDO_SLOTS=256 whole-tile copies run out fast"
+ },
+ {
+  "key": "micro-raster",
+  "title": "Compute rasteriser for pixel-sized quads (visibility buffer)",
+  "dirs": [
+   "src/shader.wgsl",
+   "src/cull.wgsl"
+  ],
+  "note": "research first, keep behind a toggle"
+ },
+ {
+  "key": "limit-surface",
+  "title": "Exact subdivision (limit surface) evaluation",
+  "dirs": [
+   "src/common.wgsl",
+   "src/main.rs"
+  ],
+  "note": "replaces the blended bilinear/tangent patch; must stay crack-free on shared edges"
+ },
+ {
+  "key": "disp-seams",
+  "title": "Verify and fix displacement continuity across patch borders",
+  "dirs": [
+   "src/brush.wgsl",
+   "src/shader.wgsl"
+  ],
+  "note": "unverified risk, write a test or a debug view first"
+ },
+ {
+  "key": "multidraw",
+  "title": "Collapse the 10 per-level indirect draws",
+  "dirs": [
+   "src/main.rs",
+   "src/shader.wgsl"
+  ],
+  "note": "only if the wgpu feature is available; fall back otherwise"
+ },
+ {
+  "key": "precision",
+  "title": "Precision at extreme zoom (patch-local coordinates, beyond level 24)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/common.wgsl",
+   "src/shader.wgsl"
+  ],
+  "note": "SHADER_MAX_LEVEL=24 comes from exact f32 tile indices"
+ },
+ {
+  "key": "refine-parallel",
+  "title": "Faster base-mesh refinement (parallel or GPU Catmull-Clark)",
+  "dirs": [
+   "src/main.rs"
+  ],
+  "note": "refine_mesh is single-threaded and HashMap based"
+ },
+ {
+  "key": "sage-sculpt-descriptors",
+  "title": "SAGE: compute geom_err/frequency descriptors from sculpted tiles",
+  "dirs": [
+   "src/main.rs"
+  ],
+  "note": "GO from DECISIONS #224: one disp_level_errors pass per edited tile; measure its cost; lookahead oracle as test reference"
+ },
+ {
+  "key": "sage-blend-toggle",
+  "title": "SAGE: default-off global patch blend 0.25 toggle",
+  "dirs": [
+   "src/common.wgsl",
+   "src/main.rs"
+  ],
+  "note": "GO from DECISIONS #216: one Uniforms/struct U field, eval_pos edge-locality kept; needs screenshot/normal check"
+ },
+ {
+  "key": "sage-encode-timing",
+  "title": "Measure per-pass CPU encode time and per-stage GPU time",
+  "dirs": [
+   "src/main.rs"
+  ],
+  "note": "DECISIONS #231 NO-GO needs these numbers; timestamp queries only if the adapter has them"
+ },
+ {
+  "key": "sage-bench-modes",
+  "title": "Reproducible benchmark modes A-F with fixed camera path",
+  "dirs": [
+   "src/main.rs",
+   "docs/DECISIONS.md"
+  ],
+  "note": "mission section 9; identical conditions; never claim unmeasured gains"
+ },
+ {
+  "key": "sage-pop-audit",
+  "title": "SAGE bench: explain mode A pop=0 and make pop comparable across modes",
+  "dirs": [
+   "src/bench.rs",
+   "src/main.rs"
+  ],
+  "note": "DECISIONS bench run: A pop 0 uninvestigated; A refines hidden patches, B-F re-enter at level 0; area-weighted pop, tested"
+ },
+ {
+  "key": "sage-gpu-complexity",
+  "title": "SAGE: GPU per-patch complexity/importance pass (read-only stats, no behaviour change)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/main.rs"
+  ],
+  "note": "counts per level/importance bucket via existing STAT counters; no CPU readback in hot path"
+ },
+ {
+  "key": "sage-dashboard",
+  "title": "SAGE dashboard: heatmap display modes and per-patch inspector",
+  "dirs": [
+   "src/shader.wgsl",
+   "src/main.rs"
+  ],
+  "note": "display mode for error/importance/level; inspector explains priority terms of picked patch"
+ },
+ {
+  "key": "sage-step-lag",
+  "title": "SAGE temporal modes E/F: stop undershooting the budget (step limiter lag)",
+  "dirs": [
+   "src/main.rs"
+  ],
+  "note": "DECISIONS close-up: E/F use 66-80% of B's quads with 3-5x higher px error; try max_step by growth rate, equal-quads comparison vs B"
+ },
+ {
+  "key": "sage-f-vs-d",
+  "title": "SAGE mode F adds nothing over D after the lag fix: find a regime where temporal control helps",
+  "dirs": [
+   "src/main.rs",
+   "src/bench.rs"
+  ],
+  "note": "DECISIONS #324: F ~ D on the close-up cube (same pop_vis at budget 24). Sweep camera speed (frames per orbit) and max_step, report pop_vis and error at equal quads vs B; a non-cube model."
+ },
+ {
+  "key": "sage-bench-models",
+  "title": "SAGE bench on a second model (sphere and bumpy cage) and repeat runs",
+  "dirs": [
+   "src/bench.rs"
+  ],
+  "note": "all measured results come from one unit cube and one run; add generated sphere/bumpy OBJ inputs and a multi-run spread so conclusions do not rest on one scene"
+ },
+ {
+  "key": "sage-cull-caps",
+  "title": "Wire SAGE levels into the renderer: per-patch level cap buffer in cull (default off)",
+  "dirs": [
+   "src/cull.wgsl",
+   "src/main.rs",
+   "tests/shaders.rs"
+  ],
+  "note": "README: allocator is CPU-only, renderer runs the original path. Add a read-only caps[pid] buffer (default 0xFFFFFFFF = no cap) so cull limits d+lt to min(lmax, caps[pid]); fill it from the allocator in modes B-F; HUD shows capped patch count; flag off must be byte-identical. Cannot run a GPU in CI: naga validation + CPU model tests only."
+ },
   {
     "key": "sage-crack-consistent-caps",
     "title": "SAGE caps must be crack-free on shared patch edges",
