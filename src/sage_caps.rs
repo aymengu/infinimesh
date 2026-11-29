@@ -281,6 +281,51 @@ pub fn cap_plateaus(caps: &[u32], levels: &[u32], edges: &[(u32, u32)], wanted: 
     out
 }
 
+/// Spends leftover quad budget after an edge pass by raising whole plateaus (`cap_plateaus`) by one level at a time. Raising a
+/// whole plateau keeps the effective edge levels equal across its binding edges, so an input with 0 effective mismatches
+/// stays at 0. Per step: cost = sum of `level_quads(cap + 1) - level_quads(cap)` over the members, benefit = sum of
+/// `importance * (geom_err(cap) - geom_err(cap + 1))`; the raise with the highest benefit per quad that still fits
+/// `budget` wins (ties: lowest first member), raises with benefit <= 0 are skipped. Effective quads = `level_quads(min(level,
+/// cap))` over all patches (`CAP_NONE` = level). Nothing is raised if the input already exceeds `budget`. At most `max_raises`
+/// steps; every step recomputes the plateaus, O(n) each, so this is a bench/experiment pass, not yet a per-frame one for 50k
+/// patches. Returns the number of raises. Pure, deterministic.
+#[allow(dead_code)]
+pub fn raise_plateaus(caps: &mut [u32], levels: &[u32], patches: &[SagePatch], edges: &[(u32, u32)], wanted: &[u32], budget: f64, max_raises: u32) -> u32 {
+    let n = caps.len().min(levels.len()).min(patches.len());
+    let eff = |caps: &[u32]| -> f64 { (0..n).map(|i| level_quads(levels[i].min(caps[i]))).sum() };
+    let mut quads = eff(caps);
+    let mut done = 0;
+    while done < max_raises {
+        let mut best: Option<(f64, usize)> = None;
+        let groups = cap_plateaus(&caps[..n], &levels[..n], edges, wanted);
+        for (gi, g) in groups.iter().enumerate() {
+            let (mut cost, mut benefit) = (0.0f64, 0.0f64);
+            for &i in g {
+                let i = i as usize;
+                let c = caps[i];
+                cost += level_quads(c + 1) - level_quads(c);
+                let w = if patches[i].importance.is_finite() { patches[i].importance.max(0.0) as f64 } else { 0.0 };
+                benefit += w * (geom_err_at_level(&patches[i].info, c) as f64 - geom_err_at_level(&patches[i].info, c + 1) as f64);
+            }
+            if benefit <= 0.0 || cost <= 0.0 || quads + cost > budget {
+                continue;
+            }
+            let ratio = benefit / cost;
+            if best.is_none_or(|(r, _)| ratio > r) {
+                best = Some((ratio, gi));
+            }
+        }
+        let Some((_, gi)) = best else { break };
+        for &i in &groups[gi] {
+            let c = caps[i as usize];
+            quads += level_quads(c + 1) - level_quads(c);
+            caps[i as usize] = c + 1;
+        }
+        done += 1;
+    }
+    done
+}
+
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
@@ -585,6 +630,45 @@ mod tests {
         assert!(g.is_empty(), "one member already at its level: whole plateau not raisable");
         assert_eq!(cap_plateaus(&[2, 2], &[6, 6], &edges, &[]), vec![vec![0], vec![1]], "missing wanted never binds");
         assert!(cap_plateaus(&[caps::CAP_NONE], &[6], &[(0, 7)], &[1]).is_empty());
+    }
+
+    fn sphere_like(n: usize) -> (Vec<SagePatch>, Vec<(u32, u32)>) {
+        let ps: Vec<SagePatch> = (0..n).map(|i| patch(0.2 + 0.1 * (i % 5) as f32, 0.5 + (i % 3) as f32)).collect();
+        let edges: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, (i + 1) % n as u32)).collect();
+        (ps, edges)
+    }
+
+    #[test]
+    fn raise_plateaus_respects_budget_and_keeps_zero_mismatches() {
+        let (ps, edges) = sphere_like(12);
+        let levels = vec![5u32; 12];
+        let wanted = vec![9u32; 12];
+        for budget in [12.0 * 16.0, 12.0 * 64.0 + 100.0, 12.0 * 256.0, 1.0e9] {
+            let mut caps = vec![2u32; 12];
+            let before = weighted_error(&ps, &levels.iter().zip(&caps).map(|(&l, &c)| l.min(c)).collect::<Vec<_>>());
+            raise_plateaus(&mut caps, &levels, &ps, &edges, &wanted, budget, 1000);
+            let eff: Vec<u32> = levels.iter().zip(&caps).map(|(&l, &c)| l.min(c)).collect();
+            assert!(levels_quads(&eff) <= budget.max(12.0 * 16.0) + 1e-9, "budget {budget}");
+            assert!(weighted_error(&ps, &eff) <= before + 1e-12);
+            assert_eq!(count_effective_mismatches(&caps, &edges, &wanted), 0);
+            assert!(caps.iter().zip(&levels).all(|(&c, &l)| c <= l));
+        }
+    }
+
+    #[test]
+    fn raise_plateaus_noop_without_room_and_deterministic() {
+        let (ps, edges) = sphere_like(6);
+        let levels = vec![5u32; 6];
+        let mut caps = vec![3u32; 6];
+        assert_eq!(raise_plateaus(&mut caps, &levels, &ps, &edges, &vec![9; 6], 6.0 * 64.0, 100), 0, "budget already used");
+        assert_eq!(caps, vec![3; 6]);
+        let (mut a, mut b) = (vec![2u32; 6], vec![2u32; 6]);
+        let ra = raise_plateaus(&mut a, &levels, &ps, &edges, &vec![9; 6], 1.0e9, 100);
+        let rb = raise_plateaus(&mut b, &levels, &ps, &edges, &vec![9; 6], 1.0e9, 100);
+        assert_eq!((ra, &a), (rb, &b));
+        assert_eq!(a, vec![5; 6], "unlimited budget raises everything to its level");
+        let mut c = vec![caps::CAP_NONE, 2];
+        assert_eq!(raise_plateaus(&mut c, &[4, 4], &ps[..2], &[(0, 1)], &[9], 1.0e9, 100), 2);
     }
 
     #[test]
