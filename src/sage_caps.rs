@@ -461,6 +461,28 @@ impl State {
     }
 }
 
+/// Cost and benefit of lifting a whole plateau (`group` = patch indices) by one level: every member's cap becomes `cap + 1`
+/// and its allocator level becomes `max(level, cap + 1)`. The effective level is `min(level, cap)` (`CAP_NONE` = level), so
+/// cost = sum of `level_quads(new_eff) - level_quads(old_eff)` and benefit = sum of `importance * (err(old_eff) - err(new_eff))`
+/// with `geom_err_at_level`. NaN or negative importance counts 0; indices out of range are skipped. Pure.
+#[allow(dead_code)]
+pub fn plateau_lift_cost_benefit(group: &[u32], caps: &[u32], levels: &[u32], patches: &[SagePatch]) -> (f64, f64) {
+    let (mut cost, mut benefit) = (0.0f64, 0.0f64);
+    for &i in group {
+        let i = i as usize;
+        if i >= caps.len() || i >= levels.len() || i >= patches.len() || caps[i] == caps::CAP_NONE {
+            continue;
+        }
+        let (c, l) = (caps[i], levels[i]);
+        let old = l.min(c);
+        let new = l.max(c.saturating_add(1)).min(c.saturating_add(1));
+        cost += level_quads(new) - level_quads(old);
+        let w = if patches[i].importance.is_finite() { patches[i].importance.max(0.0) as f64 } else { 0.0 };
+        benefit += w * (geom_err_at_level(&patches[i].info, old) as f64 - geom_err_at_level(&patches[i].info, new) as f64);
+    }
+    (cost, benefit)
+}
+
 /// Source-data flags of a [`DescriptorExt`] (bit set).
 pub const SOURCE_CAGE: u8 = 1;
 pub const SOURCE_TILE: u8 = 2;
@@ -848,5 +870,23 @@ mod tests {
         assert_eq!(unpack_descriptor_ext(0), DescriptorExt::default());
         assert_eq!(unpack_descriptor_ext(pack_descriptor_ext(&DescriptorExt { level: 255, ..Default::default() })).level, 255);
         let _ = SOURCE_TILE;
+    }
+
+    #[test]
+    fn lift_cost_benefit_cases() {
+        let ps = [patch(1.0, 1.0), patch(0.5, 1.0), patch(f32::NAN, 1.0)];
+        // level == cap: new level = cap + 1
+        let (c, b) = plateau_lift_cost_benefit(&[0], &[2, 2, 2], &[2, 5, 2], &ps);
+        assert_eq!(c, level_quads(3) - level_quads(2));
+        assert!(c > 0.0 && b >= 0.0);
+        // level > cap: same as the old raise_plateaus term
+        let (c1, b1) = plateau_lift_cost_benefit(&[1], &[2, 2, 2], &[2, 5, 2], &ps);
+        assert_eq!(c1, level_quads(3) - level_quads(2));
+        assert_eq!(b1, 0.5 * (geom_err_at_level(&ps[1].info, 2) as f64 - geom_err_at_level(&ps[1].info, 3) as f64));
+        assert_eq!(plateau_lift_cost_benefit(&[], &[2], &[2], &ps), (0.0, 0.0));
+        let (cn, bn) = plateau_lift_cost_benefit(&[2], &[2, 2, 2], &[2, 5, 2], &ps);
+        assert!(cn > 0.0);
+        assert_eq!(bn, 0.0);
+        assert_eq!(plateau_lift_cost_benefit(&[0, 7], &[caps::CAP_NONE], &[2], &ps), (0.0, 0.0));
     }
 }
