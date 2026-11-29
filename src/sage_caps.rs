@@ -70,34 +70,45 @@ pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
 }
 
 /// Makes caps agree across shared edges so both patches compute the same edge level (no cracks from different `capl`).
-/// For every pair in `edges` where both words are capped (not `CAP_NONE`) and differ, the higher cap is lowered to the lower one;
-/// repeated until nothing changes (at most 64 sweeps). Caps only ever go down, so the quad budget cannot be exceeded, and
-/// `CAP_NONE` words are never touched (a capped patch next to an uncapped one is NOT made consistent: the uncapped patch is not
-/// visible to the allocator). Edge pairs with an out-of-range index are ignored. Returns the number of edges still mismatched.
-/// Conservative: it equalises every capped connected region to its lowest cap. Pure, deterministic.
+/// Patches joined by an edge whose two words are both capped (not `CAP_NONE`) form a region (union-find); every patch of a region
+/// gets the lowest cap in it. Exact fixed point in O(n + e) (an earlier sweep version stopped after 64 sweeps and left
+/// mismatches on large cages). Caps only ever go down, so the quad budget cannot be exceeded. `CAP_NONE` words are never touched
+/// (a capped patch next to an uncapped one is NOT made consistent: the uncapped patch is not visible to the allocator). Edge pairs
+/// with an out-of-range index are ignored. Returns the number of capped edges still mismatched (0 unless input is inconsistent).
+/// Conservative: it flattens every capped region to its lowest cap. Pure, deterministic.
 pub fn make_caps_edge_consistent(caps: &mut [u32], edges: &[(u32, u32)]) -> u32 {
     let n = caps.len();
-    let ok = |a: u32, b: u32| (a as usize) < n && (b as usize) < n && a != b;
-    for _ in 0..64 {
-        let mut changed = false;
-        for &(a, b) in edges.iter().filter(|&&(a, b)| ok(a, b)) {
-            let (ca, cb) = (caps[a as usize], caps[b as usize]);
-            if ca == caps::CAP_NONE || cb == caps::CAP_NONE || ca == cb {
-                continue;
-            }
-            let lo = ca.min(cb);
-            caps[a as usize] = lo;
-            caps[b as usize] = lo;
-            changed = true;
+    let ok = |a: u32, b: u32| (a as usize) < n && (b as usize) < n && a != b && caps[a as usize] != caps::CAP_NONE && caps[b as usize] != caps::CAP_NONE;
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            parent[x as usize] = parent[parent[x as usize] as usize];
+            x = parent[x as usize];
         }
-        if !changed {
-            break;
+        x
+    }
+    for &(a, b) in edges {
+        if ok(a, b) {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra != rb {
+                parent[ra.max(rb) as usize] = ra.min(rb);
+            }
         }
     }
-    edges
-        .iter()
-        .filter(|&&(a, b)| ok(a, b) && caps[a as usize] != caps::CAP_NONE && caps[b as usize] != caps::CAP_NONE && caps[a as usize] != caps[b as usize])
-        .count() as u32
+    let mut low = vec![caps::CAP_NONE; n];
+    for i in 0..n {
+        if caps[i] != caps::CAP_NONE {
+            let r = find(&mut parent, i as u32) as usize;
+            low[r] = low[r].min(caps[i]);
+        }
+    }
+    for i in 0..n {
+        if caps[i] != caps::CAP_NONE {
+            let r = find(&mut parent, i as u32) as usize;
+            caps[i] = low[r];
+        }
+    }
+    count_mismatches(caps, edges)
 }
 
 /// Metrics of one planned frame, plain caps vs caps after `make_caps_edge_consistent`. Effective level of a patch =
@@ -115,7 +126,6 @@ pub struct CapsFrameStats {
 }
 
 /// Edges whose two patches are both capped with different caps.
-#[allow(dead_code)]
 fn count_mismatches(caps: &[u32], edges: &[(u32, u32)]) -> u32 {
     edges
         .iter()
@@ -301,6 +311,16 @@ mod tests {
         assert_eq!(a.capped, 6);
         let (c, _) = caps_frame_stats(&ps, &la, 5_000.0, &edges);
         assert_eq!(c.mismatches_consistent, 0);
+    }
+
+    #[test]
+    fn edge_consistent_long_chain_reaches_fixed_point() {
+        let n = 5000u32;
+        let mut caps: Vec<u32> = (0..n).map(|i| 3 + (i % 7)).collect();
+        caps[(n - 1) as usize] = 2;
+        let edges: Vec<(u32, u32)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        assert_eq!(make_caps_edge_consistent(&mut caps, &edges), 0);
+        assert!(caps.iter().all(|&c| c == 2));
     }
 
     #[test]

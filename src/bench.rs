@@ -136,7 +136,7 @@ pub const BENCH_MIN_PATCHES: usize = 1500;
 pub const BENCH_BUDGET_PER_QUAD: f64 = 16.0;
 /// Default orbit radius in half bounding-box diagonals.
 pub const BENCH_RADIUS: f32 = 2.5;
-const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD] [--radius HALF_DIAGONALS] [--frames N] [--max-step N]";
+const BENCH_USAGE: &str = "usage: infinimesh --bench model.obj [out.csv] [--budget QUADS_PER_CAGE_QUAD] [--radius HALF_DIAGONALS] [--frames N] [--max-step N] [--caps]";
 
 /// Parsed `--bench model.obj [out.csv] [--budget N]` command line.
 #[derive(Debug, PartialEq)]
@@ -151,6 +151,8 @@ pub struct BenchArgs {
     pub frames: usize,
     /// Level step limit per frame of modes E/F (integer 1..=8); default 1.
     pub max_step: u32,
+    /// `--caps`: run the caps-path bench (`run_caps_bench`) instead of the six-mode bench.
+    pub caps: bool,
 }
 
 /// `args` as given by `std::env::args()` (program name first). None when the command is not `--bench`; Some(Err) when the
@@ -163,6 +165,7 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
     let mut radius = BENCH_RADIUS;
     let mut frames = BENCH_FRAMES;
     let mut max_step = 1u32;
+    let mut caps = false;
     let mut pos: Vec<&String> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -190,13 +193,16 @@ pub fn parse_bench_args(args: &[String]) -> Option<Result<BenchArgs, String>> {
                 None => return Some(Err(format!("--max-step needs an integer 1..=8; {BENCH_USAGE}"))),
             }
             i += 2;
+        } else if args[i] == "--caps" {
+            caps = true;
+            i += 1;
         } else {
             pos.push(&args[i]);
             i += 1;
         }
     }
     Some(match (pos.first(), pos.get(1), pos.get(2)) {
-        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget, radius, frames, max_step }),
+        (Some(m), o, None) => Ok(BenchArgs { model: (*m).clone(), out: o.map(|x| (*x).clone()), budget, radius, frames, max_step, caps }),
         (None, ..) => Err(BENCH_USAGE.to_string()),
         _ => Err(format!("too many arguments; {BENCH_USAGE}")),
     })
@@ -253,6 +259,49 @@ pub fn run_bench_full(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
         all.extend(crate::run_sage_path_px(mode, &patch_frames, &tabs, &cfg, Some(&px)));
     }
     bench_report_csv(&all)
+}
+
+/// Header of `run_caps_bench`. `cpu_ms` = wall time of plan + edge pass + metrics for the frame (varies between runs); every other
+/// column is deterministic.
+pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms\n";
+
+/// Caps-path bench: the same camera path and patch frames as `run_bench_full`, but each frame is planned as the caps path does
+/// (`caps_frame_stats`, previous levels carried over, `max_step` 1) and plain caps are compared with edge-consistent caps.
+/// Empty mesh: header only. Budget = `quads_per_cage_quad` x cage quads.
+pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radius: f32) -> String {
+    let mut out = String::from(CAPS_HEADER);
+    if mesh.quads.is_empty() || mesh.pos.is_empty() {
+        return out;
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for p in mesh.pos.iter().filter(|p| p.is_finite()) {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let (centre, half_diag) = ((lo + hi) * 0.5, ((hi - lo) * 0.5).length().max(1e-6));
+    let path = bench_camera_path(frames, half_diag * radius, centre);
+    let patch_frames = bench_frames(mesh, &path, BENCH_VIEWPORT);
+    let edges = crate::sage_caps::shared_edges(&mesh.quads);
+    let budget = mesh.quads.len() as f64 * quads_per_cage_quad;
+    let mut prev: Vec<u32> = Vec::new();
+    for (f, patches) in patch_frames.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let (st, levels) = crate::sage_caps::caps_frame_stats(patches, &prev, budget, &edges);
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        prev = levels;
+        out.push_str(&format!(
+            "{f},{},{},{},{},{},{},{},{}\n",
+            cell(st.quads_plain, 0),
+            cell(st.quads_consistent, 0),
+            cell(st.err_plain, 4),
+            cell(st.err_consistent, 4),
+            st.mismatches_plain,
+            st.mismatches_consistent,
+            st.capped,
+            cell(ms, 3)
+        ));
+    }
+    out
 }
 
 /// Deterministic built-in bench cages as OBJ text: `cube` (8 vertices, 6 quads), `sphere` (cube faces split 8x8 and projected to the
@@ -478,12 +527,33 @@ mod tests {
     }
 
     #[test]
+    fn caps_bench_header_rows_and_determinism() {
+        let v = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let pos = vec![v(-1., -1., -1.), v(1., -1., -1.), v(1., 1., -1.), v(-1., 1., -1.), v(-1., -1., 1.), v(1., -1., 1.), v(1., 1., 1.), v(-1., 1., 1.)];
+        let nrm: Vec<Vec3> = pos.iter().map(|p| p.normalize()).collect();
+        let m = Mesh { pos, nrm, quads: vec![[3, 2, 1, 0], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] };
+        let a = run_caps_bench(&m, 6, 16.0, 2.5);
+        let b = run_caps_bench(&m, 6, 16.0, 2.5);
+        assert!(a.starts_with(CAPS_HEADER));
+        assert_eq!(a.lines().count(), 7);
+        let strip = |s: &str| s.lines().map(|l| l.rsplit_once(',').unwrap().0.to_string()).collect::<Vec<_>>();
+        assert_eq!(strip(&a), strip(&b));
+        for l in a.lines().skip(1) {
+            let c: Vec<&str> = l.split(',').collect();
+            assert_eq!(c.len(), 9);
+            assert_eq!(c[6], "0", "no mismatches after the pass: {l}");
+        }
+        assert_eq!(run_caps_bench(&Mesh { pos: vec![], nrm: vec![], quads: vec![] }, 4, 16.0, 2.5), CAPS_HEADER);
+        assert!(matches!(parse_bench_args(&["x".into(), "--bench".into(), "m".into(), "--caps".into()]), Some(Ok(BenchArgs { caps: true, .. }))));
+    }
+
+    #[test]
     fn bench_cli_args() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(parse_bench_args(&a(&["x"])), None);
         assert_eq!(parse_bench_args(&a(&["x", "m.obj"])), None);
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0, radius: 2.5, frames: BENCH_FRAMES, max_step: 1 })));
-        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0, radius: 2.5, frames: BENCH_FRAMES, max_step: 1 })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: None, budget: 16.0, radius: 2.5, frames: BENCH_FRAMES, max_step: 1, caps: false })));
+        assert_eq!(parse_bench_args(&a(&["x", "--bench", "m.obj", "o.csv"])), Some(Ok(BenchArgs { model: "m.obj".into(), out: Some("o.csv".into()), budget: 16.0, radius: 2.5, frames: BENCH_FRAMES, max_step: 1, caps: false })));
         let b = parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget", "24", "o.csv"])).unwrap().unwrap();
         assert_eq!((b.budget, b.out.as_deref()), (24.0, Some("o.csv")));
         assert!(matches!(parse_bench_args(&a(&["x", "--bench", "m.obj", "--budget"])), Some(Err(_))));

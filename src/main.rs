@@ -7365,7 +7365,7 @@ fn main() {
         let code = match parsed.and_then(|a| {
             REFINE_MIN.store(bench::BENCH_MIN_PATCHES, Ordering::Relaxed);
             let mesh = load_bench_model(&a.model)?;
-            let csv = bench::run_bench_full(&mesh, a.frames, a.budget, a.radius, a.max_step);
+            let csv = if a.caps { bench::run_caps_bench(&mesh, a.frames, a.budget, a.radius) } else { bench::run_bench_full(&mesh, a.frames, a.budget, a.radius, a.max_step) };
             match &a.out {
                 Some(o) => std::fs::write(o, &csv).map_err(|e| format!("write {o}: {e}")),
                 None => {
