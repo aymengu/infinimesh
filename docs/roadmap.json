@@ -290,5 +290,39 @@
    "src/"
   ],
   "note": "raise_plateaus never fires because cap == allocator level (docs/DECISIONS.md 2026-11-29 plateau raise). Add a pass that raises plateau levels and caps together by one, benefit per quad, within the budget; effective mismatches must stay 0 and quads <= budget. Measure err vs aware in the caps bench; claim nothing unless the CSV shows lower error."
+ },
+ {
+  "key": "sage-lifted-mismatch",
+  "title": "Export and test crack-freedom of the lifted caps result",
+  "dirs": [
+   "src/"
+  ],
+  "note": "Lifted pass (docs/DECISIONS.md 2026-11-29 lifted plateau) reports err gain but the bench CSV has no mismatch column for it, so crack-freedom is not demonstrated. Add mismatch_lifted to CAPS_HEADER/run_caps_bench from the existing mismatches_lifted, a test that it is 0 on builtin cages at radius 2.5 and 0.9, and state the result in DECISIONS.md. Fix the pass if it is not 0."
+ },
+ {
+  "key": "sage-caps-skip-write",
+  "title": "Skip the caps buffer write when no cap word changed; report hit rate over capped patches",
+  "dirs": [
+   "src/"
+  ],
+  "note": "cap_cache_stats hit rate is inflated by hidden patches (docs/DECISIONS.md cap cache). Add a pure 'changed words' diff so the queue.write_buffer is skipped when nothing changed (or only the dirty range is written), and report the hit rate over patches capped in either frame. Measure skipped writes in the bench; claim no speedup without a GPU number."
+ },
+ {
+  "key": "sage-caps-lifted-live",
+  "title": "Use the lifted caps plan in the live SAGE caps path (default off toggle)",
+  "dirs": [
+   "src/main.rs",
+   "src/sage_caps.rs"
+  ],
+  "note": "Only after sage-lifted-mismatch proves 0 mismatches. Behind a separate runtime toggle next to the SAGE caps toggle; falls back to the plain path on any failure; HUD shows quads/mismatches for the lifted plan. State how the owner verifies (HUD row, key)."
+ },
+ {
+  "key": "sage-descriptor-gpu",
+  "title": "Upload the 16-byte patch descriptor to a GPU storage buffer (read-only, no behaviour change)",
+  "dirs": [
+   "src/",
+   "src/common.wgsl"
+  ],
+  "note": "Descriptor exists CPU-only (docs/DECISIONS.md 16 bytes). Add a storage buffer sized patch_count*16, written only when the mesh or caps plan changes, plus a WGSL decode helper with a Rust/WGSL round-trip test. Renderer does not read it yet; measure upload bytes per frame (must be 0 when idle)."
  }
 ]
