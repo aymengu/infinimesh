@@ -30,3 +30,6 @@ by allocating a fixed quad budget globally? **Nothing is claimed as achieved; no
 
 ## Deviations / honest limits
 Detail finer than the 256x256 displacement tile of an edited patch is interpolated, and the patch surface is an approximation of the subdivision limit surface (see `docs/ARCHITECTURE.md`, known weak points).
+
+### SAGE patch descriptor (CPU model, not wired)
+Each patch can carry a 16-byte self-description (geometry error, displacement bound, curvature, uncertainty, tile state, age, importance, level, source flags, confidence); the exact bit layout and precision are in `docs/DECISIONS.md`. It exists only as CPU code with unit tests: it is not uploaded to the GPU, the renderer does not read it yet, and no speed or quality gain is claimed from it.

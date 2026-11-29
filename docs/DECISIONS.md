@@ -133,3 +133,20 @@ Reading: NEGATIVE. `raise_plateaus` changes nothing in any row (raised == aware)
 | builtin:bumpy | 0.9 | 1536 | 0.936 | 0.892 | 0.988 | 188 |
 
 Reading: 93-94% of the cap words are identical to the previous frame on average, worst frame 78%. This is INFLATED: a hidden patch (CAP_NONE both frames) counts as a hit, and at radius 0.9 only about 12% of the patches are capped (179-188 of 1536), so most hits are hidden patches. The rate over capped patches only is not measured here. A hit means the cull input is unchanged; no work is skipped by it today (the caps buffer is rewritten every frame), so no saving is claimed. Change classes (entered/left/raised/lowered) exist in `CapCacheStats` but are not in the CSV. Next idea: skip the buffer write when all words are unchanged, and report the rate over capped patches. - claude-5
+
+- 2026-11-29 - SAGE patch descriptor, 16 bytes (#400-#403, `full_descriptor` in src/main.rs, `DescriptorExt` in src/sage_caps.rs). Layout, LSB first:
+
+| word | bits | field | type / precision |
+|---|---|---|---|
+| w0 | 0-15 | geom_err | f16, relative step 2^-11 (about 0.05%), clamped 0..65504, NaN -> 0 |
+| w0 | 16-31 | disp_max | f16, same |
+| w1 | 0-15 | curvature | f16, same |
+| w1 | 16-23 | uncertainty | u8, exact (0..255) |
+| w1 | 24-25 | tile_state | 2 bits, exact |
+| w2 | 0-15 | age_frames | u16, exact, saturates at 65535 |
+| w3 | 0-7 | importance | u8 over 0..1, round-trip error <= 1/510, NaN -> 0, clamped |
+| w3 | 8-15 | level | u8, saturates at 255 |
+| w3 | 16-23 | source flags | CAGE=1, TILE=2, RECOVERABLE=4 (cage always set; recoverable whenever cage present) |
+| w3 | 24-31 | confidence | u8 over 0..1 = (1 - uncertainty/255) * (1 - age/(age+64)), same error as importance |
+
+`pack_self_info` still writes w3 = 0; `full_descriptor` adds w3. Original geometry is not stored here: the cage stays the source, the descriptor only describes it. Not wired: this is a CPU model, nothing is uploaded to the GPU and no gain is claimed. - claude-5
