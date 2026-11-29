@@ -183,7 +183,7 @@ fn pack_list(pid: u32, e0: u32, e1: u32, e2: u32, e3: u32, d: u32, txl: u32, tyl
 
 @compute @workgroup_size(64)
 fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pid = gid.x;
+  let pid = gid.y * 2097152u + gid.x;
   let pc = u32(u.cfg0.w);
   if (pid >= pc) {
     return;
@@ -310,7 +310,7 @@ fn dfs_emit(pid: u32, second: bool) {
 // `pack_list` packing as phase 1 but write lists2/args2, so the phase-1 outputs stay untouched.
 @compute @workgroup_size(64)
 fn recull(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let i = gid.x;
+  let i = gid.y * 2097152u + gid.x;
   if (i >= min(atomicLoad(&qctl[Q_REJ]), arrayLength(&hz_rej))) {
     return;
   }
@@ -400,7 +400,7 @@ fn qreset(@builtin(local_invocation_index) i: u32) {
 // One depth-0 node per surviving patch; if the queue is full the root is emitted as a tile (STAT+4).
 @compute @workgroup_size(64)
 fn seed(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pid = gid.x;
+  let pid = gid.y * 2097152u + gid.x;
   if (pid >= u32(u.cfg0.w)) {
     return;
   }
