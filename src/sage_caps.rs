@@ -59,6 +59,38 @@ pub fn shared_edges(quads: &[[u32; 4]]) -> Vec<(u32, u32)> {
     out
 }
 
+/// Makes caps agree across shared edges so both patches compute the same edge level (no cracks from different `capl`).
+/// For every pair in `edges` where both words are capped (not `CAP_NONE`) and differ, the higher cap is lowered to the lower one;
+/// repeated until nothing changes (at most 64 sweeps). Caps only ever go down, so the quad budget cannot be exceeded, and
+/// `CAP_NONE` words are never touched (a capped patch next to an uncapped one is NOT made consistent: the uncapped patch is not
+/// visible to the allocator). Edge pairs with an out-of-range index are ignored. Returns the number of edges still mismatched.
+/// Conservative: it equalises every capped connected region to its lowest cap. Pure, deterministic.
+#[allow(dead_code)]
+pub fn make_caps_edge_consistent(caps: &mut [u32], edges: &[(u32, u32)]) -> u32 {
+    let n = caps.len();
+    let ok = |a: u32, b: u32| (a as usize) < n && (b as usize) < n && a != b;
+    for _ in 0..64 {
+        let mut changed = false;
+        for &(a, b) in edges.iter().filter(|&&(a, b)| ok(a, b)) {
+            let (ca, cb) = (caps[a as usize], caps[b as usize]);
+            if ca == caps::CAP_NONE || cb == caps::CAP_NONE || ca == cb {
+                continue;
+            }
+            let lo = ca.min(cb);
+            caps[a as usize] = lo;
+            caps[b as usize] = lo;
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    edges
+        .iter()
+        .filter(|&&(a, b)| ok(a, b) && caps[a as usize] != caps::CAP_NONE && caps[b as usize] != caps::CAP_NONE && caps[a as usize] != caps[b as usize])
+        .count() as u32
+}
+
 impl State {
     /// Called once per frame before the uniforms are written. Costs nothing while the path is off and was never on.
     pub(crate) fn update_sage_caps(&mut self, eye: Vec3, viewport_h: f32) {
@@ -157,6 +189,36 @@ mod tests {
         assert!(shared_edges(&[[0, 1, 2, 3]]).is_empty());
         // three quads on edge (0,1): that edge is skipped, no other edge is shared
         assert!(shared_edges(&[[0, 1, 2, 3], [1, 0, 4, 5], [0, 1, 6, 7]]).is_empty());
+    }
+
+    #[test]
+    fn edge_consistent_caps_cube_and_budget() {
+        let cube = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let edges = shared_edges(&cube);
+        let mut seed = 12345u32;
+        let mut r = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % 12
+        };
+        for _ in 0..50 {
+            let before: Vec<u32> = (0..6).map(|_| r()).collect();
+            let mut caps = before.clone();
+            assert_eq!(make_caps_edge_consistent(&mut caps, &edges), 0);
+            assert!(edges.iter().all(|&(a, b)| caps[a as usize] == caps[b as usize]));
+            assert!(caps.iter().zip(&before).all(|(c, b)| c <= b), "caps only go down");
+            assert!(levels_quads(&caps) <= levels_quads(&before));
+        }
+    }
+
+    #[test]
+    fn edge_consistent_leaves_uncapped_and_bad_edges_alone() {
+        let mut caps = vec![3, caps::CAP_NONE, 5, 9];
+        let left = make_caps_edge_consistent(&mut caps, &[(0, 1), (1, 2), (2, 9), (3, 3), (0, 2)]);
+        assert_eq!(caps, vec![3, caps::CAP_NONE, 3, 9]);
+        assert_eq!(left, 0);
+        let mut chain = vec![9, 8, 7, 6, 5, 4];
+        assert_eq!(make_caps_edge_consistent(&mut chain, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]), 0);
+        assert_eq!(chain, vec![4; 6]);
     }
 
     #[test]
