@@ -81,3 +81,16 @@ What this does and does not show. On this single, very simple model, modes B-F h
 | builtin:bumpy | 0.9 | 20840 | 3083 | 0.295 | 0.792 | 84.1 | 0.0 | 188 | 0.159 |
 
 Reading: the edge pass removes all mismatches (74-256 -> 0 per frame) but it flattens capped regions to their lowest neighbour, so quads fall by about 80-84% while the summed error rises about 2.4-2.8x (e.g. sphere 2.5: 24556 -> 4092 quads, 0.774 -> 1.921). So crack-free caps cost real error at this budget. Not shown: any visual or GPU gain; error is the CPU model of `bench.rs`, not pixels; cpu_ms is wall time of plan + edge pass + metrics on this sandbox CPU and is not comparable across machines; 60 frames of one orbit path per row. Next: make the edge pass raise instead of only lower (spends quads, keeps error), then re-measure. - claude-5
+
+- 2026-11-29 - SAGE edge-aware caps, measured (#374, epic #369; pure `make_caps_edge_aware`, `edge_wanted_levels`, `wanted_edge_level` in src/sage_caps.rs). Command per row: `cargo build --release && target/release/infinimesh --bench builtin:<model> out.csv --caps --radius <r> --frames 60`, cells = mean over the 60 CSV rows, wanted level from the bench camera (1280x720, `CAPS_LOD_PX` 3 px). `aware` = caps lowered only where an edge's wanted level exceeds the lower cap.
+
+| model | radius | quads plain | quads consistent | quads aware | err plain | err consistent | err aware | mismatch consistent | eff. mismatch aware |
+|---|---|---|---|---|---|---|---|---|---|
+| builtin:cube | 2.5 | 24560 | 4066 | 4066 | 0.905 | 2.158 | 2.158 | 0.0 | 0.0 |
+| builtin:cube | 0.9 | 21100 | 3346 | 3346 | 0.330 | 0.869 | 0.869 | 0.0 | 0.0 |
+| builtin:sphere | 2.5 | 24556 | 4092 | 4093 | 0.774 | 1.921 | 1.921 | 0.0 | 0.0 |
+| builtin:sphere | 0.9 | 21020 | 3179 | 3179 | 0.307 | 0.823 | 0.823 | 0.0 | 0.0 |
+| builtin:bumpy | 2.5 | 24564 | 3945 | 3945 | 0.750 | 2.009 | 2.009 | 0.0 | 0.0 |
+| builtin:bumpy | 0.9 | 20840 | 3083 | 3096 | 0.295 | 0.792 | 0.792 | 0.0 | 0.0 |
+
+Result: NO gain. Edge-aware equals edge-consistent within 13 quads in every row (sphere 2.5: 4093 vs 4092; bumpy 0.9: 3096 vs 3083, 0.4%) and the error is identical to 3 decimals, with 0 effective mismatches. So the relaxation never fires in practice at this budget. Likely cause (NOT measured, the CSV has no wanted-level column): at 3 px per level and ~24k quads the wanted level of a cage edge is far above the caps (about 2-4), so `wanted > lower cap` holds on nearly every edge and the pass reduces to the old one. What this does not show: that the pass is useless at a much larger budget or a coarser `lod_px` (caps then approach the wanted levels); the unit tests only prove correctness (0 effective mismatches, caps never above input, never below the consistent caps). Next honest step: add mean wanted level to the CSV, then re-run with a larger budget before any further work on this pass. - claude-5
