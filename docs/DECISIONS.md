@@ -120,3 +120,16 @@ Reading: NO gain. Aware equals consistent to within 0-13 quads (0.4% at most) an
 | builtin:bumpy | 0.9 | 20840 | 3096 | 3096 | 0.295 | 0.792 | 0.792 | 0.30 |
 
 Reading: NEGATIVE. `raise_plateaus` changes nothing in any row (raised == aware), although 80-85% of the quad budget is unused after the edge pass. Cause (found by reading the numbers, then the code): `caps_from_levels` sets cap = allocator level, and the lowest-cap patch of a flattened plateau therefore has level == cap, so the rule "raise a plateau only if every member has level > cap" never fires and the plateau list is empty. The model's effective level is `min(level, cap)`, so raising a cap above its level cannot reduce the model error. The pass is correct and crack-safe but useless as designed. The real fix is to raise the plateau's allocator LEVELS together with the caps (the allocator would be allowed to spend the freed budget on the low patch of a plateau); that is a different pass and is not implemented. Not shown: any GPU result; one orbit path per row; cpu_ms of the whole stats call (all passes), this machine only. - claude-5
+
+- 2026-11-29 - Cap cache hit rate, measured (#394, epic #390). Command per row: `cargo build --release && target/release/infinimesh --bench builtin:<model> out.csv --caps --radius <r> --frames 60`; hit rate = `cache_hits / (cache_hits + cache_changed)` per frame from the CSV, frames 1-59 (frame 0 has no previous frame), `cap_cache_stats` on the plain cap words.
+
+| model | radius | patches | mean hit rate (frames 1-59) | min | max | mean capped patches |
+|---|---|---|---|---|---|---|
+| builtin:cube | 2.5 | 1536 | 0.927 | 0.783 | 0.954 | 744 |
+| builtin:cube | 0.9 | 1536 | 0.937 | 0.882 | 0.987 | 179 |
+| builtin:sphere | 2.5 | 1536 | 0.934 | 0.863 | 0.958 | 746 |
+| builtin:sphere | 0.9 | 1536 | 0.937 | 0.891 | 0.990 | 182 |
+| builtin:bumpy | 2.5 | 1536 | 0.940 | 0.915 | 0.971 | 729 |
+| builtin:bumpy | 0.9 | 1536 | 0.936 | 0.892 | 0.988 | 188 |
+
+Reading: 93-94% of the cap words are identical to the previous frame on average, worst frame 78%. This is INFLATED: a hidden patch (CAP_NONE both frames) counts as a hit, and at radius 0.9 only about 12% of the patches are capped (179-188 of 1536), so most hits are hidden patches. The rate over capped patches only is not measured here. A hit means the cull input is unchanged; no work is skipped by it today (the caps buffer is rewritten every frame), so no saving is claimed. Change classes (entered/left/raised/lowered) exist in `CapCacheStats` but are not in the CSV. Next idea: skip the buffer write when all words are unchanged, and report the rate over capped patches. - claude-5
