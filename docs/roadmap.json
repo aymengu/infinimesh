@@ -229,34 +229,58 @@
   ],
   "note": "README: allocator is CPU-only, renderer runs the original path. Add a read-only caps[pid] buffer (default 0xFFFFFFFF = no cap) so cull limits d+lt to min(lmax, caps[pid]); fill it from the allocator in modes B-F; HUD shows capped patch count; flag off must be byte-identical. Cannot run a GPU in CI: naga validation + CPU model tests only."
  },
-  {
-    "key": "sage-crack-consistent-caps",
-    "title": "SAGE caps must be crack-free on shared patch edges",
-    "dirs": [
-      "src/sage_caps.rs",
-      "src/cull.wgsl",
-      "src/main.rs",
-      "tests/shaders.rs"
-    ],
-    "note": "The merged caps path (key Y) caps patches independently; two patches sharing an edge compute edge levels with different capl, so cracks are possible where the wanted edge level exceeds the lower cap. Build a CPU edge table from cpu_quads (shared edge -> two patch ids), a pure pass that makes caps edge-consistent (never raises a patch above its allocator level, never exceeds budget), tests on cube/sphere cages that every shared edge has equal effective cap whenever the wanted level exceeds the lower cap, then count remaining mismatches in the HUD. Do not change edge_n, lv_of, snap. No claim of visual gain without measurement."
-  },
-  {
-    "key": "sage-caps-measure",
-    "title": "Measure what the caps path costs and saves (CPU model, bench CSV)",
-    "dirs": [
-      "src/bench.rs",
-      "src/sage_caps.rs",
-      "docs/DECISIONS.md"
-    ],
-    "note": "Caps path (key Y) is merged with an edge-consistency pass that flattens capped regions to their lowest cap. Measure it with the existing bench: quads and weighted error of plan_caps before vs after make_caps_edge_consistent on the builtin cube/sphere/bumpy cages and camera path, plus CPU ms of plan+pass per frame. Record in docs/DECISIONS.md with caveats; no gain claimed unless the numbers show it."
-  },
-  {
-    "key": "sage-caps-edge-aware",
-    "title": "Edge-aware caps: equalise only where the wanted edge level exceeds the lower cap",
-    "dirs": [
-      "src/sage_caps.rs",
-      "src/main.rs"
-    ],
-    "note": "make_caps_edge_consistent equalises every capped region to its lowest cap, which wastes detail. Compute the wanted level of each shared edge on the CPU from the cage (edge length in pixels, same formula as edge_n/lv_of, do not change them) and only lower a cap when wanted > lower cap. Pure function plus tests that equal-effective-level holds on every shared edge and quads never exceed the plain pass."
-  }
+ {
+  "key": "sage-crack-consistent-caps",
+  "title": "SAGE caps must be crack-free on shared patch edges",
+  "dirs": [
+   "src/sage_caps.rs",
+   "src/cull.wgsl",
+   "src/main.rs",
+   "tests/shaders.rs"
+  ],
+  "note": "The merged caps path (key Y) caps patches independently; two patches sharing an edge compute edge levels with different capl, so cracks are possible where the wanted edge level exceeds the lower cap. Build a CPU edge table from cpu_quads (shared edge -> two patch ids), a pure pass that makes caps edge-consistent (never raises a patch above its allocator level, never exceeds budget), tests on cube/sphere cages that every shared edge has equal effective cap whenever the wanted level exceeds the lower cap, then count remaining mismatches in the HUD. Do not change edge_n, lv_of, snap. No claim of visual gain without measurement."
+ },
+ {
+  "key": "sage-caps-measure",
+  "title": "Measure what the caps path costs and saves (CPU model, bench CSV)",
+  "dirs": [
+   "src/bench.rs",
+   "src/sage_caps.rs",
+   "docs/DECISIONS.md"
+  ],
+  "note": "Caps path (key Y) is merged with an edge-consistency pass that flattens capped regions to their lowest cap. Measure it with the existing bench: quads and weighted error of plan_caps before vs after make_caps_edge_consistent on the builtin cube/sphere/bumpy cages and camera path, plus CPU ms of plan+pass per frame. Record in docs/DECISIONS.md with caveats; no gain claimed unless the numbers show it."
+ },
+ {
+  "key": "sage-caps-edge-aware",
+  "title": "Edge-aware caps: equalise only where the wanted edge level exceeds the lower cap",
+  "dirs": [
+   "src/sage_caps.rs",
+   "src/main.rs"
+  ],
+  "note": "make_caps_edge_consistent equalises every capped region to its lowest cap, which wastes detail. Compute the wanted level of each shared edge on the CPU from the cage (edge length in pixels, same formula as edge_n/lv_of, do not change them) and only lower a cap when wanted > lower cap. Pure function plus tests that equal-effective-level holds on every shared edge and quads never exceed the plain pass."
+ },
+ {
+  "key": "sage-caps-raise",
+  "title": "Edge pass that raises the lower cap when budget remains",
+  "dirs": [
+   "src/"
+  ],
+  "note": "Aware pass showed no gain over flattening (docs/DECISIONS.md 2026-11-29). Add a pure pass that, per violating shared edge, raises the lower cap by one if the quad budget still allows (benefit per quad), else lowers the higher one. Tests: budget never exceeded, 0 effective mismatches, err <= aware pass. Measure in the caps bench."
+ },
+ {
+  "key": "sage-cache-metrics",
+  "title": "Temporal cache hit rate and invalidation reason in the caps path",
+  "dirs": [
+   "src/"
+  ],
+  "note": "Count per frame how many patches keep their cap/level (hit) and why others change (camera motion, budget shift, sculpt edit). Pure function + CSV columns in the caps bench + HUD text. No claim of speedup, only the measured rate."
+ },
+ {
+  "key": "sage-descriptor",
+  "title": "Compact per-patch geometry intelligence descriptor",
+  "dirs": [
+   "src/"
+  ],
+  "note": "One 16-byte GPU-friendly struct per patch (curvature, error, importance, confidence, refinement state, source flag) packed/unpacked with round-trip tests, built from existing mesh_self_infos + measured errors; document precision in docs/DECISIONS.md."
+ }
 ]
