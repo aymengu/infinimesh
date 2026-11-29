@@ -228,5 +228,16 @@
    "tests/shaders.rs"
   ],
   "note": "README: allocator is CPU-only, renderer runs the original path. Add a read-only caps[pid] buffer (default 0xFFFFFFFF = no cap) so cull limits d+lt to min(lmax, caps[pid]); fill it from the allocator in modes B-F; HUD shows capped patch count; flag off must be byte-identical. Cannot run a GPU in CI: naga validation + CPU model tests only."
- }
+ },
+  {
+    "key": "sage-crack-consistent-caps",
+    "title": "SAGE caps must be crack-free on shared patch edges",
+    "dirs": [
+      "src/sage_caps.rs",
+      "src/cull.wgsl",
+      "src/main.rs",
+      "tests/shaders.rs"
+    ],
+    "note": "The merged caps path (key Y) caps patches independently; two patches sharing an edge compute edge levels with different capl, so cracks are possible where the wanted edge level exceeds the lower cap. Build a CPU edge table from cpu_quads (shared edge -> two patch ids), a pure pass that makes caps edge-consistent (never raises a patch above its allocator level, never exceeds budget), tests on cube/sphere cages that every shared edge has equal effective cap whenever the wanted level exceeds the lower cap, then count remaining mismatches in the HUD. Do not change edge_n, lv_of, snap. No claim of visual gain without measurement."
+  }
 ]
