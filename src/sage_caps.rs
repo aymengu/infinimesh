@@ -136,6 +136,33 @@ fn count_mismatches(caps: &[u32], edges: &[(u32, u32)]) -> u32 {
         .count() as u32
 }
 
+/// Wanted level of one shared edge from its projected length: `ceil(log2(max(px_len / lod_px, 1)))`, the same formula as
+/// `edge_n` (length / `cfg0.y`) followed by `lv_of` in src/cull.wgsl (without its `cap` clamp). Non-finite or non-positive
+/// inputs give 0. Pure.
+#[allow(dead_code)]
+pub fn wanted_edge_level(px_len: f32, lod_px: f32) -> u32 {
+    if !(px_len.is_finite() && lod_px.is_finite() && px_len > 0.0 && lod_px > 0.0) {
+        return 0;
+    }
+    (px_len / lod_px).max(1.0).log2().ceil() as u32
+}
+
+/// Edges whose two patches are both capped and reach different effective edge levels, `min(wanted[i], cap)`. Edges where both
+/// caps are at or above the wanted level agree and are not counted. `wanted[i]` belongs to `edges[i]`; a missing entry counts as
+/// `u32::MAX` (no constraint from the view). Out-of-range patch indices are ignored. Pure.
+#[allow(dead_code)]
+pub fn count_effective_mismatches(caps: &[u32], edges: &[(u32, u32)], wanted: &[u32]) -> u32 {
+    edges
+        .iter()
+        .enumerate()
+        .filter(|&(i, &(a, b))| {
+            let (ca, cb) = (caps.get(a as usize).copied(), caps.get(b as usize).copied());
+            let w = wanted.get(i).copied().unwrap_or(u32::MAX);
+            matches!((ca, cb), (Some(x), Some(y)) if x != caps::CAP_NONE && y != caps::CAP_NONE && x.min(w) != y.min(w))
+        })
+        .count() as u32
+}
+
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
@@ -321,6 +348,28 @@ mod tests {
         let edges: Vec<(u32, u32)> = (0..n - 1).map(|i| (i, i + 1)).collect();
         assert_eq!(make_caps_edge_consistent(&mut caps, &edges), 0);
         assert!(caps.iter().all(|&c| c == 2));
+    }
+
+    #[test]
+    fn wanted_edge_level_matches_lv_of() {
+        assert_eq!(wanted_edge_level(1.0, 1.0), 0);
+        assert_eq!(wanted_edge_level(2.0, 1.0), 1);
+        assert_eq!(wanted_edge_level(3.0, 1.0), 2);
+        assert_eq!(wanted_edge_level(0.1, 1.0), 0);
+        assert_eq!(wanted_edge_level(64.0, 2.0), 5);
+        assert_eq!(wanted_edge_level(f32::NAN, 1.0), 0);
+        assert_eq!(wanted_edge_level(5.0, 0.0), 0);
+    }
+
+    #[test]
+    fn effective_mismatches_follow_the_wanted_level() {
+        let edges = [(0, 1)];
+        assert_eq!(count_effective_mismatches(&[3, 3], &edges, &[9]), 0);
+        assert_eq!(count_effective_mismatches(&[5, 7], &edges, &[4]), 0);
+        assert_eq!(count_effective_mismatches(&[3, 7], &edges, &[4]), 1);
+        assert_eq!(count_effective_mismatches(&[3, caps::CAP_NONE], &edges, &[4]), 0);
+        assert_eq!(count_effective_mismatches(&[3, 7], &edges, &[]), 1);
+        assert_eq!(count_effective_mismatches(&[3, 7], &[(0, 9)], &[4]), 0);
     }
 
     #[test]
