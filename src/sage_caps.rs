@@ -330,6 +330,50 @@ pub fn raise_plateaus(caps: &mut [u32], levels: &[u32], patches: &[SagePatch], e
     done
 }
 
+/// How much of the cap buffer stayed the same between two frames. A hit = the cap word is identical (the cull input did not
+/// change; this says nothing about work saved). Changes are classified only by what the words show: `entered` (was `CAP_NONE`,
+/// now capped), `left` (reverse), `raised` / `lowered` (both capped, different). Reasons such as camera motion or sculpting are
+/// not visible here and are not claimed.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapCacheStats {
+    pub hits: u32,
+    pub entered: u32,
+    pub left: u32,
+    pub raised: u32,
+    pub lowered: u32,
+    pub total: u32,
+}
+
+impl CapCacheStats {
+    /// `hits / total`; 1.0 when there are no patches.
+    #[allow(dead_code)]
+    pub fn hit_rate(&self) -> f64 {
+        if self.total == 0 { 1.0 } else { self.hits as f64 / self.total as f64 }
+    }
+}
+
+/// Compares the cap words of the previous and the current frame. Patches are matched by index over the longer of the two slices;
+/// a missing word counts as `CAP_NONE`, so extra capped patches count as `entered` (or `left` when only `prev` has them) and
+/// extra uncapped ones as hits. Never panics. Pure.
+#[allow(dead_code)]
+pub fn cap_cache_stats(prev: &[u32], now: &[u32]) -> CapCacheStats {
+    let n = prev.len().max(now.len());
+    let mut s = CapCacheStats { total: n as u32, ..Default::default() };
+    for i in 0..n {
+        let (a, b) = (prev.get(i).copied().unwrap_or(caps::CAP_NONE), now.get(i).copied().unwrap_or(caps::CAP_NONE));
+        match (a == caps::CAP_NONE, b == caps::CAP_NONE) {
+            (true, true) => s.hits += 1,
+            (true, false) => s.entered += 1,
+            (false, true) => s.left += 1,
+            (false, false) if a == b => s.hits += 1,
+            (false, false) if b > a => s.raised += 1,
+            (false, false) => s.lowered += 1,
+        }
+    }
+    s
+}
+
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
@@ -682,6 +726,27 @@ mod tests {
         assert_eq!(a, vec![5; 6], "unlimited budget raises everything to its level");
         let mut c = vec![caps::CAP_NONE, 2];
         assert_eq!(raise_plateaus(&mut c, &[4, 4], &ps[..2], &[(0, 1)], &[9], 1.0e9, 100), 2);
+    }
+
+    #[test]
+    fn cap_cache_stats_classes_and_rate() {
+        let n = caps::CAP_NONE;
+        let st = cap_cache_stats(&[n, 3, 4, 5, 6, n], &[n, 3, n, 7, 1, 9]);
+        assert_eq!(st, CapCacheStats { hits: 2, entered: 1, left: 1, raised: 1, lowered: 1, total: 6 });
+        assert!((st.hit_rate() - 2.0 / 6.0).abs() < 1e-12);
+        assert_eq!(st.hits + st.entered + st.left + st.raised + st.lowered, st.total);
+        let same = cap_cache_stats(&[1, n, 5], &[1, n, 5]);
+        assert_eq!((same.hit_rate(), same.hits), (1.0, 3));
+    }
+
+    #[test]
+    fn cap_cache_stats_empty_and_length_mismatch() {
+        let n = caps::CAP_NONE;
+        assert_eq!(cap_cache_stats(&[], &[]).hit_rate(), 1.0);
+        let a = cap_cache_stats(&[], &[2, n]);
+        assert_eq!((a.entered, a.hits, a.total), (1, 1, 2));
+        let b = cap_cache_stats(&[2, n, 4], &[]);
+        assert_eq!((b.left, b.hits, b.total), (2, 1, 3));
     }
 
     #[test]
