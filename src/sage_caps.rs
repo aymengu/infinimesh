@@ -163,6 +163,42 @@ pub fn count_effective_mismatches(caps: &[u32], edges: &[(u32, u32)], wanted: &[
         .count() as u32
 }
 
+/// Edge-aware version of `make_caps_edge_consistent`: an edge is only equalised when its two capped patches reach different
+/// effective edge levels, `min(wanted[i], cap)`. Then the higher cap is lowered to the lower one. Two caps that are both at or
+/// above the wanted level stay as they are, so detail is kept where the view does not ask for more. Worklist to the exact fixed
+/// point (every lowering re-queues the edges of that patch); caps only go down (to a value some neighbour already has), so the
+/// quad budget cannot be exceeded and every result cap is >= the one of `make_caps_edge_consistent`. `CAP_NONE` words are never
+/// touched; out-of-range indices are ignored; a missing `wanted[i]` means no view constraint (`u32::MAX`). Returns the effective
+/// mismatches left (0 unless the input has self-loops). Pure, deterministic.
+#[allow(dead_code)]
+pub fn make_caps_edge_aware(caps: &mut [u32], edges: &[(u32, u32)], wanted: &[u32]) -> u32 {
+    let n = caps.len();
+    let valid = |a: u32, b: u32| (a as usize) < n && (b as usize) < n && a != b;
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (i, &(a, b)) in edges.iter().enumerate() {
+        if valid(a, b) {
+            adj[a as usize].push(i as u32);
+            adj[b as usize].push(i as u32);
+        }
+    }
+    let mut queue: Vec<u32> = (0..edges.len() as u32).rev().collect();
+    while let Some(i) = queue.pop() {
+        let (a, b) = edges[i as usize];
+        if !valid(a, b) || caps[a as usize] == caps::CAP_NONE || caps[b as usize] == caps::CAP_NONE {
+            continue;
+        }
+        let w = wanted.get(i as usize).copied().unwrap_or(u32::MAX);
+        let (ca, cb) = (caps[a as usize], caps[b as usize]);
+        if ca.min(w) == cb.min(w) {
+            continue;
+        }
+        let (hi, lo_cap) = if ca > cb { (a, cb) } else { (b, ca) };
+        caps[hi as usize] = lo_cap;
+        queue.extend(adj[hi as usize].iter().copied());
+    }
+    count_effective_mismatches(caps, edges, wanted)
+}
+
 /// Plans a frame like `State::update_sage_caps` and measures it. Returns the stats and the new allocator levels (feed them back
 /// as `prev`). Deterministic; no GPU.
 #[allow(dead_code)]
@@ -370,6 +406,45 @@ mod tests {
         assert_eq!(count_effective_mismatches(&[3, caps::CAP_NONE], &edges, &[4]), 0);
         assert_eq!(count_effective_mismatches(&[3, 7], &edges, &[]), 1);
         assert_eq!(count_effective_mismatches(&[3, 7], &[(0, 9)], &[4]), 0);
+    }
+
+    #[test]
+    fn edge_aware_keeps_detail_where_wanted_is_low() {
+        let edges = [(0, 1), (1, 2)];
+        let mut c = [5, 7, 9];
+        assert_eq!(make_caps_edge_aware(&mut c, &edges, &[3, 3]), 0);
+        assert_eq!(c, [5, 7, 9], "all caps above wanted: nothing to do");
+        let mut c = [2, 7, 9];
+        assert_eq!(make_caps_edge_aware(&mut c, &edges, &[3, 3]), 0);
+        assert_eq!(c, [2, 2, 2], "cap below wanted spreads");
+        let mut c = [5, 7, 9];
+        assert_eq!(make_caps_edge_aware(&mut c, &edges, &[0, 0]), 0);
+        assert_eq!(c, [5, 7, 9], "wanted 0 changes nothing");
+        let mut c = [3, caps::CAP_NONE, 1];
+        make_caps_edge_aware(&mut c, &edges, &[9, 9]);
+        assert_eq!(c, [3, caps::CAP_NONE, 1]);
+    }
+
+    #[test]
+    fn edge_aware_vs_consistent_on_cube_and_chain() {
+        let cube = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let edges = shared_edges(&cube);
+        for seed in 0..40u32 {
+            let caps0: Vec<u32> = (0..6).map(|i| (seed.wrapping_mul(7) + i * 5) % 6).collect();
+            let wanted: Vec<u32> = (0..edges.len() as u32).map(|i| (seed + i * 3) % 6).collect();
+            let (mut aware, mut cons) = (caps0.clone(), caps0.clone());
+            assert_eq!(make_caps_edge_aware(&mut aware, &edges, &wanted), 0);
+            make_caps_edge_consistent(&mut cons, &edges);
+            for i in 0..6 {
+                assert!(aware[i] <= caps0[i] && aware[i] >= cons[i], "seed {seed} patch {i}");
+            }
+        }
+        let n = 5000u32;
+        let mut c: Vec<u32> = (0..n).map(|i| 3 + (i % 7)).collect();
+        c[(n - 1) as usize] = 2;
+        let chain: Vec<(u32, u32)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        assert_eq!(make_caps_edge_aware(&mut c, &chain, &vec![8; chain.len()]), 0);
+        assert!(c.iter().all(|&x| x == 2));
     }
 
     #[test]
