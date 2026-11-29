@@ -184,6 +184,10 @@ pub struct CapsFrameStats {
     pub quads_raised: f64,
     pub err_raised: f64,
     pub mismatches_raised: u32,
+    /// After `raise_levels_with_caps` on the aware result (levels and caps lifted together within the budget).
+    pub quads_lifted: f64,
+    pub err_lifted: f64,
+    pub mismatches_lifted: u32,
 }
 
 /// Edges whose two patches are both capped with different caps.
@@ -405,6 +409,10 @@ pub fn caps_frame_stats_full(patches: &[SagePatch], prev: &[u32], budget: f64, e
     let mut raised = aware.clone();
     raise_plateaus(&mut raised, &levels, patches, edges, wanted, budget, 20 * levels.len() as u32 + 20);
     let mismatches_raised = count_effective_mismatches(&raised, edges, wanted);
+    let (mut lifted, mut lifted_levels) = (aware.clone(), levels.clone());
+    raise_levels_with_caps(&mut lifted, &mut lifted_levels, patches, edges, wanted, budget, 20 * levels.len() as u32 + 20);
+    let mismatches_lifted = count_effective_mismatches(&lifted, edges, wanted);
+    let el: Vec<u32> = lifted_levels.iter().zip(&lifted).map(|(&l, &c)| l.min(c)).collect();
     let eff = |caps: &[u32]| -> Vec<u32> { levels.iter().zip(caps).map(|(&l, &c)| l.min(c)).collect() };
     let (ep, ec, ea, er) = (eff(&plain), eff(&cons), eff(&aware), eff(&raised));
     let stats = CapsFrameStats {
@@ -421,6 +429,9 @@ pub fn caps_frame_stats_full(patches: &[SagePatch], prev: &[u32], budget: f64, e
         quads_raised: levels_quads(&er),
         err_raised: weighted_error(patches, &er),
         mismatches_raised,
+        quads_lifted: levels_quads(&el),
+        err_lifted: weighted_error(patches, &el),
+        mismatches_lifted,
     };
     (stats, levels, plain)
 }
@@ -678,6 +689,9 @@ mod tests {
         assert!(a.err_aware <= a.err_consistent + 1e-9);
         assert_eq!(a.mismatches_raised, 0);
         assert!(a.err_raised <= a.err_aware + 1e-9);
+        assert_eq!(a.mismatches_lifted, 0);
+        assert!(a.err_lifted <= a.err_aware + 1e-9);
+        assert!(a.quads_lifted <= a.quads_plain.max(5_000.0) + 1e-9);
         assert!(a.quads_raised >= a.quads_aware - 1e-9 && a.quads_raised <= a.quads_plain.max(5_000.0) + 1e-9);
         assert!(a.err_consistent + 1e-12 >= a.err_plain);
         assert_eq!(a.capped, 6);
