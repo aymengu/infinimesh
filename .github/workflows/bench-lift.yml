@@ -26,7 +26,7 @@ jobs:
               print("MISSING",f); sys.exit()
           rows=list(csv.DictReader(open(f)))[1:]
           mean=lambda k: sum(float(x[k]) for x in rows)/len(rows)
-          print("::notice::RESULT",m,r,len(rows),"patches?","|".join(f"{k}={mean(k):.4f}" for k in ["quads_plain","quads_aware","err_aware","quads_raised","err_raised","quads_lifted","err_lifted","cpu_ms"]), "mism_lifted_max",max(int(x["mismatch_aware"]) for x in rows))
+          print("::notice::RESULT",m,r,len(rows),"patches?","|".join(f"{k}={mean(k):.4f}" for k in ["quads_plain","err_plain","err_consistent","quads_consistent","quads_aware","err_aware","quads_raised","err_raised","quads_lifted","err_lifted","cpu_ms"]), "mism_plain_max",max(int(x["mismatch_plain"]) for x in rows))
           PY
             done
           done
