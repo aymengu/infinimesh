@@ -107,3 +107,16 @@ Result: NO gain. Edge-aware equals edge-consistent within 13 quads in every row 
 | builtin:bumpy | 0.9 | 20840 | 3083 | 3096 | 0.295 | 0.792 | 0.792 |
 
 Reading: NO gain. Aware equals consistent to within 0-13 quads (0.4% at most) and has identical error; effective mismatches are 0 in all rows (both passes are crack-safe by this model). Likely reason (not verified separately): the budget caps are small (a few levels) while the wanted level of a patch edge at 3 px is large, so wanted > lower cap on nearly every shared edge and the aware rule degenerates to the old flattening. The loss versus plain caps (about -80% quads, error x2.4-2.8) therefore comes from the rule that neighbours must share one effective level, not from the old pass being too coarse. Not shown: any GPU or visual result; one orbit path per row; the wanted level is the full patch-edge length (total depth units, same as caps), not per tile. Next idea: let the allocator raise the lower cap of an edge instead of lowering the higher one when budget remains (spends quads, restores error). - claude-5
+
+- 2026-11-29 - Plateau raise, measured (#385, epic #381). Command per row: `cargo build --release && target/release/infinimesh --bench builtin:<model> out.csv --caps --radius <r> --frames 60`; means over the 60 CSV rows; budget = 16 quads per cage quad of the refined cage; `raised` = `make_caps_edge_aware` then `raise_plateaus`; effective mismatches 0 in all rows.
+
+| model | radius | quads plain | quads aware | quads raised | err plain | err aware | err raised | cpu ms |
+|---|---|---|---|---|---|---|---|---|
+| builtin:cube | 2.5 | 24560 | 4066 | 4066 | 0.905 | 2.158 | 2.158 | 0.51 |
+| builtin:cube | 0.9 | 21100 | 3346 | 3346 | 0.330 | 0.869 | 0.869 | 0.30 |
+| builtin:sphere | 2.5 | 24556 | 4093 | 4093 | 0.774 | 1.921 | 1.921 | 0.66 |
+| builtin:sphere | 0.9 | 21020 | 3179 | 3179 | 0.307 | 0.823 | 0.823 | 0.45 |
+| builtin:bumpy | 2.5 | 24564 | 3945 | 3945 | 0.750 | 2.009 | 2.009 | 0.50 |
+| builtin:bumpy | 0.9 | 20840 | 3096 | 3096 | 0.295 | 0.792 | 0.792 | 0.30 |
+
+Reading: NEGATIVE. `raise_plateaus` changes nothing in any row (raised == aware), although 80-85% of the quad budget is unused after the edge pass. Cause (found by reading the numbers, then the code): `caps_from_levels` sets cap = allocator level, and the lowest-cap patch of a flattened plateau therefore has level == cap, so the rule "raise a plateau only if every member has level > cap" never fires and the plateau list is empty. The model's effective level is `min(level, cap)`, so raising a cap above its level cannot reduce the model error. The pass is correct and crack-safe but useless as designed. The real fix is to raise the plateau's allocator LEVELS together with the caps (the allocator would be allowed to spend the freed budget on the low patch of a plateau); that is a different pass and is not implemented. Not shown: any GPU result; one orbit path per row; cpu_ms of the whole stats call (all passes), this machine only. - claude-5
