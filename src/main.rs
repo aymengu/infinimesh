@@ -2518,6 +2518,18 @@ fn descriptor_confidence(info: &PatchSelfInfo) -> f32 {
     ((1.0 - u) * (1.0 - age / (age + 64.0))).clamp(0.0, 1.0)
 }
 
+/// SAGE: full 16-byte descriptor = `pack_self_info` words 0..=2 plus w3 from `DescriptorExt` (importance, level saturated to
+/// 255, source flags: cage always, tile when `has_tile`, recoverable whenever the cage is present, confidence from
+/// `descriptor_confidence`). `pack_self_info` itself is unchanged and keeps w3 = 0.
+#[allow(dead_code)]
+fn full_descriptor(info: &PatchSelfInfo, importance: f32, level: u32, has_tile: bool) -> [u32; 4] {
+    use sage_caps::{pack_descriptor_ext, DescriptorExt, SOURCE_CAGE, SOURCE_RECOVERABLE, SOURCE_TILE};
+    let mut w = pack_self_info(info);
+    let source = SOURCE_CAGE | SOURCE_RECOVERABLE | if has_tile { SOURCE_TILE } else { 0 };
+    w[3] = pack_descriptor_ext(&DescriptorExt { importance, level: level.min(255) as u8, source, confidence: descriptor_confidence(info) });
+    w
+}
+
 /// Importance-weighted error removed by going from `level` to `level + 1`. 0 at or beyond `TILE_LEVEL`; negative or
 /// non-finite importance counts as 0.
 #[allow(dead_code)]
@@ -9557,6 +9569,23 @@ mod effective_err_tests {
             let c = descriptor_confidence(&inf(1.0, u as u8, 17));
             assert!((0.0..=1.0).contains(&c));
         }
+    }
+
+    #[test]
+    fn full_descriptor_joins_words() {
+        let i = inf(1.5, 20, 5);
+        let w = full_descriptor(&i, 0.5, 300, true);
+        assert_eq!(std::mem::size_of_val(&w), 16);
+        assert_eq!(w[..3], pack_self_info(&i)[..3]);
+        let e = sage_caps::unpack_descriptor_ext(w[3]);
+        assert!((e.importance - 0.5).abs() <= 1.0 / 255.0);
+        assert!((e.confidence - descriptor_confidence(&i)).abs() <= 1.0 / 255.0);
+        assert_eq!(e.level, 255);
+        assert!(e.source & sage_caps::SOURCE_CAGE != 0 && e.source & sage_caps::SOURCE_TILE != 0);
+        let n = sage_caps::unpack_descriptor_ext(full_descriptor(&i, 0.1, 2, false)[3]);
+        assert_eq!(n.source & sage_caps::SOURCE_TILE, 0);
+        assert_ne!(n.source & sage_caps::SOURCE_CAGE, 0);
+        assert_eq!(pack_self_info(&i)[3], 0);
     }
 
     #[test]
