@@ -265,7 +265,7 @@ pub fn run_bench_full(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
 /// column is deterministic.
 /// Pixel size one edge level stands for in the caps bench (renderer default `target_px` 3 at `lod_scale` 1).
 pub const CAPS_LOD_PX: f32 = 3.0;
-pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms,quads_aware,err_aware,mismatch_aware,quads_raised,err_raised,mismatch_raised,cache_hits,cache_changed,quads_lifted,err_lifted\n";
+pub const CAPS_HEADER: &str = "frame,quads_plain,quads_consistent,err_plain,err_consistent,mismatch_plain,mismatch_consistent,capped,cpu_ms,quads_aware,err_aware,mismatch_aware,quads_raised,err_raised,mismatch_raised,cache_hits,cache_changed,quads_lifted,err_lifted,mismatch_lifted\n";
 
 /// Caps-path bench: the same camera path and patch frames as `run_bench_full`, but each frame is planned as the caps path does
 /// (`caps_frame_stats`, previous levels carried over, `max_step` 1) and plain caps are compared with edge-consistent caps.
@@ -300,7 +300,7 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         prev = levels;
         out.push_str(&format!(
-            "{f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{f},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             cell(st.quads_plain, 0),
             cell(st.quads_consistent, 0),
             cell(st.err_plain, 4),
@@ -318,7 +318,8 @@ pub fn run_caps_bench(mesh: &Mesh, frames: usize, quads_per_cage_quad: f64, radi
             cache_hits,
             cache_changed,
             cell(st.quads_lifted, 0),
-            cell(st.err_lifted, 4)
+            cell(st.err_lifted, 4),
+            st.mismatches_lifted
         ));
     }
     out
@@ -561,7 +562,8 @@ mod tests {
         for l in a.lines().skip(1) {
             let c: Vec<&str> = l.split(',').collect();
             assert_eq!(c.len(), CAPS_HEADER.trim_end().split(',').count());
-            assert_eq!(c.len(), 19);
+            assert_eq!(c.len(), 20);
+            assert_eq!(c[19], "0", "no effective mismatches after the lift: {l}");
             assert!(c[17].parse::<f64>().is_ok() && c[18].parse::<f64>().is_ok(), "lifted columns are numbers: {l}");
             let (h, ch): (usize, usize) = (c[15].parse().unwrap(), c[16].parse().unwrap());
             assert!(h + ch == 0 || h + ch == 6, "hits + changed is 0 on frame 0 and the patch count after: {l}");
